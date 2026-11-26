@@ -28,6 +28,8 @@ jobs:
   build:
     runs-on: windows-latest
     environment: Build
+    env:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
 
     steps:
     - uses: actions/checkout@v6
@@ -109,10 +111,12 @@ jobs:
         compression-level: 9
         if-no-files-found: error
 
-    - id: optional_step_id
+    - name: Sign OptiScaler DLL
+      id: sign
+      if: ${{ env.SIGNPATH_API_TOKEN != '' }}
       uses: signpath/github-action-submit-signing-request@v2
       with:
-        api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+        api-token: '${{ env.SIGNPATH_API_TOKEN }}'
         organization-id: 'cea1f484-9039-4fe9-bb48-e7e5b0b09526'
         project-slug: 'OptiScaler'
         signing-policy-slug: 'release-signing'
@@ -121,6 +125,7 @@ jobs:
         output-artifact-directory: 'signed'
 
     - name: Copy Back Signed Library
+      if: ${{ steps.sign.outcome == 'success' }}
       id: copy_back
       working-directory: ${{ github.workspace }}
       shell: powershell
@@ -128,17 +133,19 @@ jobs:
         cd .\signed
         copy .\OptiScaler.dll '${{ github.workspace }}\x64\Release\a\OptiScaler.dll' -Force
 
-    - name: Compress the artifact 
+    - name: Compress the artifact
+      env:
+        PACKAGE_NAME: ${{ steps.get_version.outputs.filename }}${{ steps.sign.outcome != 'success' && '_unsigned' || '' }}
       run: |
-        $zipName = "${{ steps.get_version.outputs.filename }}.7z"
+        $zipName = "$env:PACKAGE_NAME.7z"
         7z a -r ${{ github.workspace }}\$zipName ${{ github.workspace }}\x64\Release\a\*.*
 
       continue-on-error: false
         
     - uses: actions/upload-artifact@v7.0.0
       with:
-        name: '${{ steps.get_version.outputs.filename }}'
-        path: '${{ github.workspace }}\${{ steps.get_version.outputs.filename }}.7z'
+        name: ${{ steps.get_version.outputs.filename }}${{ steps.sign.outcome != 'success' && '_unsigned' || '' }}
+        path: ${{ github.workspace }}\${{ steps.get_version.outputs.filename }}${{ steps.sign.outcome != 'success' && '_unsigned' || '' }}.7z
         compression-level: 0
         archive: false
         if-no-files-found: error
