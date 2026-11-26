@@ -28,8 +28,6 @@ jobs:
   build:
     runs-on: windows-latest
     environment: Build
-    env:
-      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
 
     steps:
     - uses: actions/checkout@v6
@@ -111,12 +109,21 @@ jobs:
         compression-level: 9
         if-no-files-found: error
 
+    - name: Check whether SignPath is configured
+      id: signing
+      env:
+        SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+      shell: pwsh
+      run: |
+        $configured = -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)
+        "configured=$($configured.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
     - name: Sign OptiScaler DLL
       id: sign
-      if: ${{ env.SIGNPATH_API_TOKEN != '' }}
+      if: ${{ steps.signing.outputs.configured == 'true' }}
       uses: signpath/github-action-submit-signing-request@v2
       with:
-        api-token: '${{ env.SIGNPATH_API_TOKEN }}'
+        api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
         organization-id: 'cea1f484-9039-4fe9-bb48-e7e5b0b09526'
         project-slug: 'OptiScaler'
         signing-policy-slug: 'release-signing'
