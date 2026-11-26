@@ -78,6 +78,15 @@ void XeLL::deinit()
 
 void* XeLL::get_tech_context() { return xell_context; }
 
+void XeLL::reset_fg_state()
+{
+    last_low_latency_mode = UINT32_MAX;
+    last_minimum_interval_us = UINT32_MAX;
+    last_low_latency_boost = UINT32_MAX;
+    sleep_last_id = 0;
+    simulation_start_last_id = 0;
+}
+
 void XeLL::get_sleep_status(SleepParams* sleep_params)
 {
     xell_sleep_params_t xell_sleep_params {};

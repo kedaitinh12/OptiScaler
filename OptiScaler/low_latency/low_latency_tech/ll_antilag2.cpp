@@ -52,6 +52,15 @@ void AntiLag2::set_fg_type(bool interpolated, uint64_t frame_id)
         AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, false);
 }
 
+void AntiLag2::reset_fg_state()
+{
+    const bool wasInFg = std::exchange(previous_interpolated, false) || previous_oob_frame_id != INVALID_ID;
+    previous_oob_frame_id = INVALID_ID;
+
+    if (wasInFg && dx12_ctx.m_pAntiLagAPI)
+        AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, false);
+}
+
 bool AntiLag2::init(IUnknown* pDevice)
 {
     if (!dx12_ctx.m_pAntiLagAPI && !dx11_ctx.m_pAntiLagAPI && pDevice)

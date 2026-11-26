@@ -1255,10 +1255,54 @@ void InputCommon::fg_frame_type(bool interpolated)
         tech->set_async_marker(nullptr, { 0, MarkerType::OUT_OF_BAND_PRESENT_START, interpolated });
 }
 
+static std::atomic_bool g_dlssgResetPhase { false };
+
+void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive)
+{
+    // Only the present thread calls this; covers NvngxFG, DLSSG (Streamline), Upscaler, XeFG, FSRFG, and FlipMeter.
+    static bool wasFgActive = false;
+    static int lastInterpCount = 0;
+    static bool wasTyping = false;
+    static bool wasFocused = true;
+    static std::chrono::steady_clock::time_point lastPresentTime {};
+
+    const auto now = std::chrono::steady_clock::now();
+    const bool hasStall =
+        lastPresentTime.time_since_epoch().count() != 0 && (now - lastPresentTime) > std::chrono::milliseconds(200);
+    lastPresentTime = now;
+
+    const bool focused = (hWnd == nullptr) || (GetForegroundWindow() == hWnd && !IsIconic(hWnd));
+    const bool regainedFocus = !wasFocused && focused;
+    wasFocused = focused;
+
+    const int interpCount = State::Instance().DlssgDetectedInterpolationCount();
+    const bool interpChanged = std::exchange(lastInterpCount, interpCount) != interpCount;
+    const bool fgToggled = std::exchange(wasFgActive, fgActive) != fgActive;
+    const bool typing = dlssg_types_presents();
+    const bool stoppedTyping = std::exchange(wasTyping, typing) && !typing;
+
+    if (regainedFocus || hasStall || interpChanged || fgToggled || stoppedTyping)
+    {
+        g_dlssgResetPhase.store(true, std::memory_order_release);
+
+        if (State::Instance().activeFgOutput == FGOutput::XeFG)
+            reset_xefg_batches();
+
+        if (auto tech = currently_active_tech.load(); tech != nullptr)
+        {
+            tech->reset_fg_state();
+            apply_sleep_mode(tech.get());
+        }
+    }
+}
+
 void InputCommon::dlssg_present()
 {
     // Only the present thread calls this
     static uint32_t presents = 0;
+
+    if (g_dlssgResetPhase.exchange(false, std::memory_order_acq_rel))
+        presents = 0;
 
     if (!dlssg_types_presents())
     {

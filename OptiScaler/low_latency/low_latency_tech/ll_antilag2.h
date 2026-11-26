@@ -36,6 +36,7 @@ class AntiLag2 : public LowLatencyTech
     LowLatencyMode get_mode() override { return LowLatencyMode::AntiLag2; };
     void* get_tech_context() override;
     void set_fg_type(bool interpolated, uint64_t frame_id) override;
+    void reset_fg_state() override;
     void set_low_latency_override(ForceReflex low_latency_override) override
     {
         this->low_latency_override = low_latency_override;
