@@ -1237,12 +1237,30 @@ void InputCommon::fg_output_present(ID3D12CommandQueue* presentQueue, bool prese
 // AntiLag 2 only knows the generated frames from the frame type set right before each present. DLSSG's out of band
 // present markers don't give a usable one with more than 1 generated frame, the presents themselves do: the first of
 // each batch as the real frame. OptiScaler's XeFG sets it in fg_output_present, its real frame is the last of a batch.
+static int effective_dlssg_interp_count()
+{
+    static std::atomic_bool seenStreamlineActive { false };
+    const auto& state = State::Instance();
+    const auto slMode = state.dlssgLastSetMode;
+
+    if (slMode != sl::DLSSGMode::eOff)
+        seenStreamlineActive.store(true, std::memory_order_relaxed);
+
+    // Streamline sets eOff immediately when entering in-game menus, whereas DlssgDetectedInterpolationCount()
+    // stays non-zero for 6 non-FG frames (evalWithoutFG == 6). Clear immediately so AntiLag 2 never receives
+    // interpolated frame types on real menu presents.
+    if (seenStreamlineActive.load(std::memory_order_relaxed) && slMode == sl::DLSSGMode::eOff)
+        return 0;
+
+    return state.DlssgDetectedInterpolationCount();
+}
+
 bool InputCommon::dlssg_types_presents()
 {
     auto fgOutput = State::Instance().activeFgOutput;
 
     return activeOutput == LowLatencyMode::AntiLag2 && fgOutput != FGOutput::FSRFG && fgOutput != FGOutput::XeFG &&
-           fgOutput != FGOutput::FlipMeter && State::Instance().DlssgDetectedInterpolationCount() > 0;
+           fgOutput != FGOutput::FlipMeter && effective_dlssg_interp_count() > 0;
 }
 
 // As FSR-FG's swapchain: the frame type right before each present of a game frame with generated frames
@@ -1257,13 +1275,14 @@ void InputCommon::fg_frame_type(bool interpolated)
 
 static std::atomic_bool g_dlssgResetPhase { false };
 
-void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive)
+void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisible)
 {
     // Only the present thread calls this; covers NvngxFG, DLSSG (Streamline), Upscaler, XeFG, FSRFG, and FlipMeter.
     static bool wasFgActive = false;
     static int lastInterpCount = 0;
     static bool wasTyping = false;
     static bool wasFocused = true;
+    static bool wasMenuVisible = false;
     static std::chrono::steady_clock::time_point lastPresentTime {};
 
     const auto now = std::chrono::steady_clock::now();
@@ -1275,13 +1294,14 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive)
     const bool regainedFocus = !wasFocused && focused;
     wasFocused = focused;
 
-    const int interpCount = State::Instance().DlssgDetectedInterpolationCount();
+    const int interpCount = effective_dlssg_interp_count();
     const bool interpChanged = std::exchange(lastInterpCount, interpCount) != interpCount;
     const bool fgToggled = std::exchange(wasFgActive, fgActive) != fgActive;
+    const bool menuToggled = std::exchange(wasMenuVisible, menuVisible) != menuVisible;
     const bool typing = dlssg_types_presents();
     const bool stoppedTyping = std::exchange(wasTyping, typing) && !typing;
 
-    if (regainedFocus || hasStall || interpChanged || fgToggled || stoppedTyping)
+    if (regainedFocus || hasStall || interpChanged || fgToggled || stoppedTyping || menuToggled)
     {
         g_dlssgResetPhase.store(true, std::memory_order_release);
 
@@ -1315,7 +1335,7 @@ void InputCommon::dlssg_present()
     if (tech == nullptr)
         return;
 
-    auto frames = static_cast<uint32_t>(State::Instance().DlssgDetectedInterpolationCount()) + 1;
+    auto frames = static_cast<uint32_t>(effective_dlssg_interp_count()) + 1;
     bool interpolated = presents++ % frames != 0;
 
     tech->set_async_marker(nullptr, { 0, MarkerType::OUT_OF_BAND_PRESENT_START, interpolated });
@@ -1521,9 +1541,11 @@ void InputCommon::update()
         bool driverCountsFg = fgActive && activeOutput == LowLatencyMode::Reflex && output_api == API::Vulkan &&
                               vkFg != nullptr && vkFg->OwnsSwapchain(VulkanHooks::LowLatencySwapchain());
 
+        const int dlssgInterpCount = effective_dlssg_interp_count();
+
         // The game's own DLSSG (NvngxFG input) presents its generated frames to the same swapchain, so the driver
         // counts those too. Counted again here, a 72 FPS limit at 4x became 18 presents per second (Endfield).
-        bool driverCountsGameDlssg = !fgActive && state.DlssgDetectedInterpolationCount() > 0 &&
+        bool driverCountsGameDlssg = !fgActive && dlssgInterpCount > 0 &&
                                      activeOutput == LowLatencyMode::Reflex && output_api == API::Vulkan &&
                                      VulkanHooks::LowLatencySwapchain() != VK_NULL_HANDLE;
 
@@ -1535,9 +1557,9 @@ void InputCommon::update()
         {
             interval *= fg->GetInterpolatedFrameCount() + 1;
         }
-        else if (state.DlssgDetectedInterpolationCount() > 0)
+        else if (dlssgInterpCount > 0)
         {
-            interval *= state.DlssgDetectedInterpolationCount() + 1;
+            interval *= dlssgInterpCount + 1;
         }
         else if (activeInput == LowLatencyInput::AntiLag2 && reports_frame_generation(LowLatencyInput::AntiLag2))
         {

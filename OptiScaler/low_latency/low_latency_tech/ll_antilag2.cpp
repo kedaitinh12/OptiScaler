@@ -27,10 +27,34 @@ inline HRESULT AntiLag2::al2_sleep()
 
     // auto pre_sleep = Util::GetTimestamp();
 
-    if (dx12_ctx.m_pAntiLagAPI)
-        result = AMD::AntiLag2DX12::Update(&dx12_ctx, is_enabled(), max_fps);
-    else if (dx11_ctx.m_pAntiLagAPI)
-        result = AMD::AntiLag2DX11::Update(&dx11_ctx, is_enabled(), max_fps);
+    if (pending_driver_reset.exchange(false, std::memory_order_acq_rel))
+    {
+        std::unique_lock lock(dx12_ctx_mutex);
+        if (dx12_ctx.m_pAntiLagAPI && dx12_device != nullptr)
+        {
+            AMD::AntiLag2DX12::Update(&dx12_ctx, false, 0);
+            AMD::AntiLag2DX12::DeInitialize(&dx12_ctx);
+            dx12_ctx = {};
+
+            Amdxc64Hooks::giveGameAl2Proxy = false;
+            ScopedSkipVulkanHooks skipVulkanHooks {};
+            HRESULT reinitHr = AMD::AntiLag2DX12::Initialize(&dx12_ctx, dx12_device);
+            Amdxc64Hooks::giveGameAl2Proxy = true;
+
+            if (reinitHr == S_OK)
+                LOG_INFO("FSR Anti-Lag 2.0 DX12 context reset");
+            else
+                LOG_WARN("FSR Anti-Lag 2.0 DX12 context reset failed: 0x{:X}", (UINT) reinitHr);
+        }
+    }
+
+    {
+        std::shared_lock lock(dx12_ctx_mutex);
+        if (dx12_ctx.m_pAntiLagAPI)
+            result = AMD::AntiLag2DX12::Update(&dx12_ctx, is_enabled(), max_fps);
+        else if (dx11_ctx.m_pAntiLagAPI)
+            result = AMD::AntiLag2DX11::Update(&dx11_ctx, is_enabled(), max_fps);
+    }
 
     // log_event("al2_sleep", "{}", Util::GetTimestamp() - pre_sleep);
 
@@ -43,6 +67,13 @@ inline HRESULT AntiLag2::al2_sleep()
 // HACK: To make AL2 somewhat work with MFG
 void AntiLag2::set_fg_type(bool interpolated, uint64_t frame_id)
 {
+    if (pending_driver_reset.load(std::memory_order_acquire))
+        return;
+
+    std::shared_lock lock(dx12_ctx_mutex);
+    if (!dx12_ctx.m_pAntiLagAPI)
+        return;
+
     const bool afterGenerated = std::exchange(previous_interpolated, interpolated);
 
     if (afterGenerated || interpolated)
@@ -54,11 +85,12 @@ void AntiLag2::set_fg_type(bool interpolated, uint64_t frame_id)
 
 void AntiLag2::reset_fg_state()
 {
-    const bool wasInFg = std::exchange(previous_interpolated, false) || previous_oob_frame_id != INVALID_ID;
+    previous_interpolated = false;
     previous_oob_frame_id = INVALID_ID;
 
-    if (wasInFg && dx12_ctx.m_pAntiLagAPI)
-        AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, false);
+    std::shared_lock lock(dx12_ctx_mutex);
+    if (dx12_ctx.m_pAntiLagAPI && dx12_device != nullptr)
+        pending_driver_reset.store(true, std::memory_order_release);
 }
 
 bool AntiLag2::init(IUnknown* pDevice)
@@ -117,20 +149,27 @@ bool AntiLag2::init(IUnknown* pDevice)
 
 void AntiLag2::deinit()
 {
-    if (dx12_ctx.m_pAntiLagAPI)
-    {
-        // WAR for AL2 not deiniting properly when it's enabled
-        AMD::AntiLag2DX12::Update(&dx12_ctx, false, 0);
+    pending_driver_reset.store(false, std::memory_order_release);
 
-        if (!AMD::AntiLag2DX12::DeInitialize(&dx12_ctx))
-            LOG_INFO("FSR Anti-Lag 2.0 DX12 deinitialized");
-    }
-
-    // Held while the context lives
-    if (dx12_device != nullptr)
     {
-        dx12_device->Release();
-        dx12_device = nullptr;
+        std::unique_lock lock(dx12_ctx_mutex);
+        if (dx12_ctx.m_pAntiLagAPI)
+        {
+            // WAR for AL2 not deiniting properly when it's enabled
+            AMD::AntiLag2DX12::Update(&dx12_ctx, false, 0);
+
+            if (!AMD::AntiLag2DX12::DeInitialize(&dx12_ctx))
+                LOG_INFO("FSR Anti-Lag 2.0 DX12 deinitialized");
+
+            dx12_ctx = {};
+        }
+
+        // Held while the context lives
+        if (dx12_device != nullptr)
+        {
+            dx12_device->Release();
+            dx12_device = nullptr;
+        }
     }
 
     if (dx11_ctx.m_pAntiLagAPI && !AMD::AntiLag2DX11::DeInitialize(&dx11_ctx))
@@ -205,7 +244,12 @@ void AntiLag2::set_marker(IUnknown* pDevice, const MarkerParams& marker_params)
         break;
 
     case MarkerType::PRESENT_START:
-        AMD::AntiLag2DX12::MarkEndOfFrameRendering(&dx12_ctx);
+        if (!pending_driver_reset.load(std::memory_order_acquire))
+        {
+            std::shared_lock lock(dx12_ctx_mutex);
+            if (dx12_ctx.m_pAntiLagAPI)
+                AMD::AntiLag2DX12::MarkEndOfFrameRendering(&dx12_ctx);
+        }
         break;
     }
 }

@@ -571,7 +571,7 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         MenuOverlayDx::Present(pSwapChain, SyncInterval, Flags, pPresentParameters, pDevice, hWnd, isUWP);
 
         const bool fgIsActiveNow = fg != nullptr && fg->IsActive() && !fg->IsPaused();
-        InputCommon::on_swapchain_present(hWnd, fgIsActiveNow);
+        InputCommon::on_swapchain_present(hWnd, fgIsActiveNow, MenuOverlayBase::IsVisible());
 
         if (State::Instance().activeFgOutput == FGOutput::FSRFG || State::Instance().activeFgOutput == FGOutput::XeFG)
         {

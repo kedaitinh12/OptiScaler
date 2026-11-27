@@ -5,6 +5,9 @@
 #include <ffx_antilag2_dx12.h>
 #include <ffx_antilag2_dx11.h>
 
+#include <atomic>
+#include <shared_mutex>
+
 class AntiLag2 : public LowLatencyTech
 {
   private:
@@ -12,6 +15,8 @@ class AntiLag2 : public LowLatencyTech
     AMD::AntiLag2DX11::Context dx11_ctx = {};
     ID3D12Device* dx12_device = nullptr;
 
+    std::shared_mutex dx12_ctx_mutex;
+    std::atomic_bool pending_driver_reset { false };
     std::mutex amdxc64_load_mutex;
     uint64_t amdxc64_load_times = 0;
 
