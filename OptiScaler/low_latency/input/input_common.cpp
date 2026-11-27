@@ -1275,6 +1275,18 @@ void InputCommon::fg_frame_type(bool interpolated)
 
 static std::atomic_bool g_dlssgResetPhase { false };
 
+InputCommon::ScopedPresentGuard::ScopedPresentGuard() : tech(currently_active_tech.load())
+{
+    if (tech != nullptr)
+        tech->on_present_begin();
+}
+
+InputCommon::ScopedPresentGuard::~ScopedPresentGuard()
+{
+    if (tech != nullptr)
+        tech->on_present_end();
+}
+
 void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisible)
 {
     // Only the present thread calls this; covers NvngxFG, DLSSG (Streamline), Upscaler, XeFG, FSRFG, and FlipMeter.
@@ -1283,25 +1295,23 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
     static bool wasTyping = false;
     static bool wasFocused = true;
     static bool wasMenuVisible = false;
-    static std::chrono::steady_clock::time_point lastPresentTime {};
-
-    const auto now = std::chrono::steady_clock::now();
-    const bool hasStall =
-        lastPresentTime.time_since_epoch().count() != 0 && (now - lastPresentTime) > std::chrono::milliseconds(200);
-    lastPresentTime = now;
 
     const bool focused = (hWnd == nullptr) || (GetForegroundWindow() == hWnd && !IsIconic(hWnd));
     const bool regainedFocus = !wasFocused && focused;
     wasFocused = focused;
 
     const int interpCount = effective_dlssg_interp_count();
-    const bool interpChanged = std::exchange(lastInterpCount, interpCount) != interpCount;
-    const bool fgToggled = std::exchange(wasFgActive, fgActive) != fgActive;
+    const int prevInterpCount = std::exchange(lastInterpCount, interpCount);
+    const bool dlssgExited = prevInterpCount > 0 && interpCount == 0;
+    const bool dlssgMultiplierChanged = prevInterpCount > 0 && interpCount > 0 && prevInterpCount != interpCount;
+    const bool fgExited = std::exchange(wasFgActive, fgActive) && !fgActive;
     const bool menuToggled = std::exchange(wasMenuVisible, menuVisible) != menuVisible;
     const bool typing = dlssg_types_presents();
     const bool stoppedTyping = std::exchange(wasTyping, typing) && !typing;
 
-    if (regainedFocus || hasStall || interpChanged || fgToggled || stoppedTyping || menuToggled)
+    // Never reset AntiLag 2 context on loading stalls or on FG entry (0 -> N), as mid-batch resets
+    // desynchronize dlssg_present() phase from Streamline's real/generated present order.
+    if (regainedFocus || dlssgExited || dlssgMultiplierChanged || fgExited || stoppedTyping || menuToggled)
     {
         g_dlssgResetPhase.store(true, std::memory_order_release);
 
@@ -1334,6 +1344,13 @@ void InputCommon::dlssg_present()
 
     if (tech == nullptr)
         return;
+
+    // Keep phase pinned at 0 while an AntiLag 2 driver context reset is pending on the simulation thread.
+    if (tech->is_reset_pending())
+    {
+        presents = 0;
+        return;
+    }
 
     auto frames = static_cast<uint32_t>(effective_dlssg_interp_count()) + 1;
     bool interpolated = presents++ % frames != 0;
@@ -1545,9 +1562,8 @@ void InputCommon::update()
 
         // The game's own DLSSG (NvngxFG input) presents its generated frames to the same swapchain, so the driver
         // counts those too. Counted again here, a 72 FPS limit at 4x became 18 presents per second (Endfield).
-        bool driverCountsGameDlssg = !fgActive && dlssgInterpCount > 0 &&
-                                     activeOutput == LowLatencyMode::Reflex && output_api == API::Vulkan &&
-                                     VulkanHooks::LowLatencySwapchain() != VK_NULL_HANDLE;
+        bool driverCountsGameDlssg = !fgActive && dlssgInterpCount > 0 && activeOutput == LowLatencyMode::Reflex &&
+                                     output_api == API::Vulkan && VulkanHooks::LowLatencySwapchain() != VK_NULL_HANDLE;
 
         if (xefg_paced() || driverCountsFg || driverCountsGameDlssg)
         {

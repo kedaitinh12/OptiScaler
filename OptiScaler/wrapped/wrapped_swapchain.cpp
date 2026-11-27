@@ -598,11 +598,14 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
     LOG_DEBUG("Calling original present");
 
-    // swapchain present
-    if (pPresentParameters == nullptr)
-        presentResult = pSwapChain->Present(SyncInterval, Flags);
-    else
-        presentResult = ((IDXGISwapChain1*) pSwapChain)->Present1(SyncInterval, Flags, pPresentParameters);
+    // swapchain present (guarded so AntiLag 2 context reset never races with IDXGISwapChain::Present)
+    {
+        InputCommon::ScopedPresentGuard presentGuard;
+        if (pPresentParameters == nullptr)
+            presentResult = pSwapChain->Present(SyncInterval, Flags);
+        else
+            presentResult = ((IDXGISwapChain1*) pSwapChain)->Present1(SyncInterval, Flags, pPresentParameters);
+    }
 
     DeferredRelease::Process();
 

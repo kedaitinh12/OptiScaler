@@ -27,24 +27,31 @@ inline HRESULT AntiLag2::al2_sleep()
 
     // auto pre_sleep = Util::GetTimestamp();
 
-    if (pending_driver_reset.exchange(false, std::memory_order_acq_rel))
+    if (pending_driver_reset.load(std::memory_order_acquire))
     {
         std::unique_lock lock(dx12_ctx_mutex);
-        if (dx12_ctx.m_pAntiLagAPI && dx12_device != nullptr)
+        if (pending_driver_reset.load(std::memory_order_acquire))
         {
-            AMD::AntiLag2DX12::Update(&dx12_ctx, false, 0);
-            AMD::AntiLag2DX12::DeInitialize(&dx12_ctx);
-            dx12_ctx = {};
+            if (dx12_ctx.m_pAntiLagAPI && dx12_device != nullptr)
+            {
+                AMD::AntiLag2DX12::Update(&dx12_ctx, false, 0);
+                AMD::AntiLag2DX12::DeInitialize(&dx12_ctx);
+                dx12_ctx = {};
 
-            Amdxc64Hooks::giveGameAl2Proxy = false;
-            ScopedSkipVulkanHooks skipVulkanHooks {};
-            HRESULT reinitHr = AMD::AntiLag2DX12::Initialize(&dx12_ctx, dx12_device);
-            Amdxc64Hooks::giveGameAl2Proxy = true;
+                Amdxc64Hooks::giveGameAl2Proxy = false;
+                ScopedSkipVulkanHooks skipVulkanHooks {};
+                HRESULT reinitHr = AMD::AntiLag2DX12::Initialize(&dx12_ctx, dx12_device);
+                Amdxc64Hooks::giveGameAl2Proxy = true;
 
-            if (reinitHr == S_OK)
-                LOG_INFO("FSR Anti-Lag 2.0 DX12 context reset");
-            else
-                LOG_WARN("FSR Anti-Lag 2.0 DX12 context reset failed: 0x{:X}", (UINT) reinitHr);
+                if (reinitHr == S_OK)
+                    LOG_INFO("FSR Anti-Lag 2.0 DX12 context reset");
+                else
+                    LOG_WARN("FSR Anti-Lag 2.0 DX12 context reset failed: 0x{:X}", (UINT) reinitHr);
+            }
+
+            // Clear only after Initialize() finishes so dlssg_present() holds phase at 0 until the new context is
+            // ready.
+            pending_driver_reset.store(false, std::memory_order_release);
         }
     }
 
