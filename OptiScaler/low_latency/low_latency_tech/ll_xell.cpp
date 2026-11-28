@@ -80,11 +80,10 @@ void* XeLL::get_tech_context() { return xell_context; }
 
 void XeLL::reset_fg_state()
 {
+    std::scoped_lock lock(sleep_mode_mutex);
     last_low_latency_mode = UINT32_MAX;
     last_minimum_interval_us = UINT32_MAX;
     last_low_latency_boost = UINT32_MAX;
-    sleep_last_id = 0;
-    simulation_start_last_id = 0;
 }
 
 void XeLL::get_sleep_status(SleepParams* sleep_params)
@@ -117,6 +116,7 @@ void XeLL::set_sleep_mode(SleepMode* sleep_mode)
     if (Config::Instance()->ForceXeLL.value_or_default())
         xell_sleep_params.minimumIntervalUs /= 2;
 
+    std::scoped_lock lock(sleep_mode_mutex);
     if (xell_sleep_params.bLowLatencyMode != last_low_latency_mode ||
         xell_sleep_params.minimumIntervalUs != last_minimum_interval_us ||
         xell_sleep_params.bLowLatencyBoost != last_low_latency_boost)
@@ -143,14 +143,16 @@ void XeLL::set_marker(IUnknown* pDevice, const MarkerParams& marker_params)
     switch (marker_params.marker_type)
     {
     case MarkerType::SIMULATION_START:
-        simulation_start_last_id = marker_params.frame_id;
+    {
+        simulation_start_last_id.store(marker_params.frame_id, std::memory_order_relaxed);
 
         // Call sleep just before simulation start if sleep isn't getting called
-        if (sleep_last_id + 10 < simulation_start_last_id)
+        if (sleep_last_id.load(std::memory_order_relaxed) + 10 < marker_params.frame_id)
             xell_sleep(frame_id);
 
         add_marker(frame_id, XELL_SIMULATION_START);
         break;
+    }
     case MarkerType::SIMULATION_END:
         add_marker(frame_id, XELL_SIMULATION_END);
         break;
@@ -196,18 +198,20 @@ void XeLL::set_async_marker(IUnknown* pCommandQueue, const MarkerParams& marker_
 
 void XeLL::sleep(std::optional<uint32_t> frame_id)
 {
+    uint64_t target_id = 0;
     if (frame_id.has_value())
     {
-        sleep_last_id = frame_id.value();
+        target_id = frame_id.value();
     }
     else
     {
         // This can either be better than sleeping in XELL_SIMULATION_START
         // or be a total mess if +1 is not correct
-        sleep_last_id = simulation_start_last_id + 1;
+        target_id = simulation_start_last_id.load(std::memory_order_relaxed) + 1;
     }
 
-    xell_sleep((uint32_t) sleep_last_id);
+    sleep_last_id.store(target_id, std::memory_order_relaxed);
+    xell_sleep((uint32_t) target_id);
 }
 
 xell_result_t XeLL::xellGetFramesReports(xell_frame_report_t* outdata) const

@@ -2,19 +2,23 @@
 
 #include "low_latency_tech.h"
 
+#include <atomic>
+#include <mutex>
+
 #include <xell_d3d12.h>
 #include "low_latency/input/input_xell.h"
 #include <proxies/XeLL_Proxy.h>
 
 class XeLL : public LowLatencyTech
 {
-    uint64_t simulation_start_last_id {};
-    uint64_t sleep_last_id {};
+    std::atomic_uint64_t simulation_start_last_id { 0 };
+    std::atomic_uint64_t sleep_last_id { 0 };
 
     xell_context_handle_t xell_context {};
     ID3D12Device* dx12_device = nullptr;
 
     // The sleep mode last sent to this context, the first one always goes out
+    std::mutex sleep_mode_mutex;
     uint32_t last_low_latency_mode = UINT32_MAX;
     uint32_t last_minimum_interval_us = UINT32_MAX;
     uint32_t last_low_latency_boost = UINT32_MAX;

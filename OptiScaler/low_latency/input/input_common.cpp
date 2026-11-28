@@ -51,7 +51,7 @@ uint64_t sleep_count = 0;
 uint64_t present_count_completed = 0;
 uint64_t resume_after_present = 0;
 uint64_t gate_generation = 0;
-std::thread::id present_thread;
+DWORD present_thread_id = 0;
 std::chrono::steady_clock::time_point last_present_time {};
 constexpr auto present_lifetime = std::chrono::milliseconds(250);
 
@@ -60,6 +60,7 @@ void reset_counts_locked()
     sleep_count = 0;
     present_count_completed = 0;
     resume_after_present = 0;
+    present_thread_id = 0;
     last_present_time = {};
     ++gate_generation;
 }
@@ -101,7 +102,7 @@ void wait_for_previous_present()
 
     const auto now = std::chrono::steady_clock::now();
     const auto completedBatches = present_count_completed / multiplier;
-    if (now - last_present_time >= present_lifetime || present_thread == std::this_thread::get_id() ||
+    if (now - last_present_time >= present_lifetime || present_thread_id == GetCurrentThreadId() ||
         present_count_completed < resume_after_present)
     {
         sleep_count = completedBatches;
@@ -1440,7 +1441,7 @@ void InputCommon::on_swapchain_present_complete()
             reset_counts_locked();
         ++present_count_completed;
         last_present_time = now;
-        present_thread = std::this_thread::get_id();
+        present_thread_id = GetCurrentThreadId();
     }
     al2_mfg_gate_cv.notify_all();
 }
