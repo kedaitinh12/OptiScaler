@@ -17,6 +17,7 @@
 #include <framegen/IFGFeature_Dx12.h>
 #include <nvapi/fakenvapi.h>
 
+#include <condition_variable>
 #include <deque>
 
 std::atomic<std::shared_ptr<LowLatencyTech>> InputCommon::currently_active_tech;
@@ -40,9 +41,74 @@ static bool marker_supported(InputMarkerMode mode, MarkerType type)
     }
 }
 
+namespace
+{
+std::atomic<int> own_dlssg_interp_count { 0 };
+std::atomic_bool al2_mfg_gate_active { false };
+std::mutex al2_mfg_gate_mutex;
+std::condition_variable al2_mfg_gate_cv;
+uint64_t last_present_end_id = 0;
+uint64_t resume_after_present = 0;
+uint64_t gate_generation = 0;
+std::thread::id present_end_thread;
+std::chrono::steady_clock::time_point last_present_end_time {};
+constexpr auto marker_lifetime = std::chrono::milliseconds(250);
+
+void reset_al2_mfg_gate()
+{
+    {
+        std::scoped_lock lock(al2_mfg_gate_mutex);
+        last_present_end_id = 0;
+        resume_after_present = 0;
+        ++gate_generation;
+    }
+    al2_mfg_gate_cv.notify_all();
+}
+
+void notify_present_end_marker(uint64_t frameId)
+{
+    if (frameId == 0 || !al2_mfg_gate_active.load())
+        return;
+
+    {
+        std::scoped_lock lock(al2_mfg_gate_mutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_present_end_time >= marker_lifetime)
+            resume_after_present = 0;
+        else if (last_present_end_id >= frameId)
+            return;
+
+        last_present_end_id = frameId;
+        last_present_end_time = now;
+        present_end_thread = std::this_thread::get_id();
+    }
+    al2_mfg_gate_cv.notify_all();
+}
+
+void wait_for_previous_present(uint64_t frameId)
+{
+    if (frameId < 2 || !al2_mfg_gate_active.load())
+        return;
+
+    std::unique_lock lock(al2_mfg_gate_mutex);
+    if (last_present_end_id == 0 || last_present_end_id >= frameId - 1 || frameId - last_present_end_id > 8 ||
+        present_end_thread == std::this_thread::get_id() || last_present_end_id < resume_after_present ||
+        std::chrono::steady_clock::now() - last_present_end_time >= marker_lifetime)
+        return;
+
+    const auto generation = gate_generation;
+    // A stopped or delayed marker stream must catch up before it can stall another frame.
+    if (!al2_mfg_gate_cv.wait_for(lock, std::chrono::milliseconds(40),
+                                  [&] { return gate_generation != generation || last_present_end_id >= frameId - 1; }))
+        resume_after_present = frameId - 1;
+}
+} // namespace
+
 // private
 bool InputCommon::deinit_current_tech()
 {
+    al2_mfg_gate_active.store(false);
+    reset_al2_mfg_gate();
     // currently_active_tech becomes nullptr
     // but we need to wait for all users of the old one to release
     auto old_tech = currently_active_tech.exchange(nullptr);
@@ -441,6 +507,8 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
         for (auto& id : last_marker_frame_ids)
             id = 0;
 
+        reset_al2_mfg_gate();
+
         if (auto current_tech = currently_active_tech.load())
             apply_sleep_mode(current_tech.get()); // Restore any potential sleep mode
     }
@@ -633,6 +701,10 @@ InputResult InputCommon::sleep(const InputContext& inputContext, IUnknown* pDevi
     {
         const auto start = std::chrono::steady_clock::now();
         current_tech->sleep(frame_id);
+
+        if (frame_id && current_tech->get_mode() == LowLatencyMode::AntiLag2 && current_tech->is_enabled())
+            wait_for_previous_present(*frame_id);
+
         last_sleep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
     else
@@ -668,6 +740,8 @@ InputResult InputCommon::set_marker(const InputContext& inputContext, IUnknown* 
 
     if (marker_params.marker_type == MarkerType::PRESENT_START)
         last_present_start_frame_id = marker_params.frame_id;
+    else if (marker_params.marker_type == MarkerType::PRESENT_END)
+        notify_present_end_marker(marker_params.frame_id);
 
     // Without frame ids there's nothing to report, the overlay's timings need them
     if (!inputContext.noFrameId)
@@ -1246,6 +1320,13 @@ static int effective_dlssg_interp_count()
     if (slMode != sl::DLSSGMode::eOff)
         seenStreamlineActive.store(true, std::memory_order_relaxed);
 
+    // When OptiScaler's own DLSSG output is active (FGInput: Upscaler), CurrentFG() tracks the live multiplier.
+    if (state.activeFgOutput == FGOutput::DLSSG)
+    {
+        if (const int count = own_dlssg_interp_count.load(); count > 0)
+            return count;
+    }
+
     // Streamline sets eOff immediately when entering in-game menus, whereas DlssgDetectedInterpolationCount()
     // stays non-zero for 6 non-FG frames (evalWithoutFG == 6). Clear immediately so AntiLag 2 never receives
     // interpolated frame types on real menu presents.
@@ -1314,6 +1395,7 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
     if (regainedFocus || dlssgExited || dlssgMultiplierChanged || fgExited || stoppedTyping || menuToggled)
     {
         g_dlssgResetPhase.store(true, std::memory_order_release);
+        reset_al2_mfg_gate();
 
         if (State::Instance().activeFgOutput == FGOutput::XeFG)
             reset_xefg_batches();
@@ -1454,6 +1536,24 @@ void InputCommon::update()
 {
     auto& state = State::Instance();
     auto current_tech = currently_active_tech.load();
+    // Sample the live output on the present path; input and marker threads only need the count.
+    if (state.activeFgOutput == FGOutput::DLSSG)
+    {
+        auto* fg = state.CurrentFG();
+        own_dlssg_interp_count.store(fg && fg->IsGenerating() ? static_cast<int>(fg->GetInterpolatedFrameCount()) : 0);
+    }
+    else if (own_dlssg_interp_count.load() != 0)
+        own_dlssg_interp_count.store(0);
+
+    const bool gateActive = current_tech && current_tech->get_mode() == LowLatencyMode::AntiLag2 &&
+                            !InputXeLL::IsNative() && current_tech->is_enabled() && effective_dlssg_interp_count() > 1;
+    if (al2_mfg_gate_active.load() != gateActive)
+    {
+        al2_mfg_gate_active.store(gateActive);
+        if (!gateActive)
+            reset_al2_mfg_gate();
+    }
+
     bool active = false;
     ++present_count;
 
