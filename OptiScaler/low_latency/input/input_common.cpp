@@ -110,13 +110,13 @@ void wait_for_previous_present()
     }
 
     sleep_count = std::max(sleep_count, completedBatches) + 1;
-    const auto allowedLead = multiplier + multiplier / 2;
+    const uint64_t allowedLead = uint64_t { 2 } * multiplier;
     if (sleep_count * multiplier <= present_count_completed + allowedLead)
         return;
 
     const auto needed = sleep_count * multiplier - allowedLead;
     const auto generation = gate_generation;
-    if (!al2_mfg_gate_cv.wait_for(lock, std::chrono::milliseconds(40),
+    if (!al2_mfg_gate_cv.wait_for(lock, std::chrono::milliseconds(25),
                                   [&] { return gate_generation != generation || present_count_completed >= needed; }))
     {
         resume_after_present = needed;
@@ -720,10 +720,10 @@ InputResult InputCommon::sleep(const InputContext& inputContext, IUnknown* pDevi
     if (auto current_tech = currently_active_tech.load())
     {
         const auto start = std::chrono::steady_clock::now();
-        current_tech->sleep(frame_id);
-
         if (current_tech->get_mode() == LowLatencyMode::AntiLag2 && current_tech->is_enabled())
             wait_for_previous_present();
+
+        current_tech->sleep(frame_id);
 
         last_sleep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
