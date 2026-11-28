@@ -44,71 +44,90 @@ static bool marker_supported(InputMarkerMode mode, MarkerType type)
 namespace
 {
 std::atomic<int> own_dlssg_interp_count { 0 };
-std::atomic_bool al2_mfg_gate_active { false };
+std::atomic<uint32_t> al2_mfg_multiplier { 0 };
 std::mutex al2_mfg_gate_mutex;
 std::condition_variable al2_mfg_gate_cv;
-uint64_t last_present_end_id = 0;
+uint64_t sleep_count = 0;
+uint64_t present_count_completed = 0;
 uint64_t resume_after_present = 0;
 uint64_t gate_generation = 0;
-std::thread::id present_end_thread;
-std::chrono::steady_clock::time_point last_present_end_time {};
-constexpr auto marker_lifetime = std::chrono::milliseconds(250);
+std::thread::id present_thread;
+std::chrono::steady_clock::time_point last_present_time {};
+constexpr auto present_lifetime = std::chrono::milliseconds(250);
+
+void reset_counts_locked()
+{
+    sleep_count = 0;
+    present_count_completed = 0;
+    resume_after_present = 0;
+    last_present_time = {};
+    ++gate_generation;
+}
 
 void reset_al2_mfg_gate()
 {
     {
         std::scoped_lock lock(al2_mfg_gate_mutex);
-        last_present_end_id = 0;
-        resume_after_present = 0;
-        ++gate_generation;
+        reset_counts_locked();
     }
     al2_mfg_gate_cv.notify_all();
 }
 
-void notify_present_end_marker(uint64_t frameId)
+void set_al2_mfg_multiplier(uint32_t multiplier)
 {
-    if (frameId == 0 || !al2_mfg_gate_active.load())
+    if (al2_mfg_multiplier.load() == multiplier)
         return;
 
     {
         std::scoped_lock lock(al2_mfg_gate_mutex);
-        const auto now = std::chrono::steady_clock::now();
-        if (now - last_present_end_time >= marker_lifetime)
-            resume_after_present = 0;
-        else if (last_present_end_id >= frameId)
+        if (al2_mfg_multiplier.load() == multiplier)
             return;
 
-        last_present_end_id = frameId;
-        last_present_end_time = now;
-        present_end_thread = std::this_thread::get_id();
+        reset_counts_locked();
+        al2_mfg_multiplier.store(multiplier);
     }
     al2_mfg_gate_cv.notify_all();
 }
 
-void wait_for_previous_present(uint64_t frameId)
+void wait_for_previous_present()
 {
-    if (frameId < 2 || !al2_mfg_gate_active.load())
+    if (al2_mfg_multiplier.load() == 0)
         return;
 
     std::unique_lock lock(al2_mfg_gate_mutex);
-    if (last_present_end_id == 0 || last_present_end_id >= frameId - 1 || frameId - last_present_end_id > 8 ||
-        present_end_thread == std::this_thread::get_id() || last_present_end_id < resume_after_present ||
-        std::chrono::steady_clock::now() - last_present_end_time >= marker_lifetime)
+    const uint32_t multiplier = al2_mfg_multiplier.load();
+    if (multiplier == 0 || present_count_completed == 0)
         return;
 
+    const auto now = std::chrono::steady_clock::now();
+    const auto completedBatches = present_count_completed / multiplier;
+    if (now - last_present_time >= present_lifetime || present_thread == std::this_thread::get_id() ||
+        present_count_completed < resume_after_present)
+    {
+        sleep_count = completedBatches;
+        return;
+    }
+
+    sleep_count = std::max(sleep_count, completedBatches) + 1;
+    const auto allowedLead = multiplier + multiplier / 2;
+    if (sleep_count * multiplier <= present_count_completed + allowedLead)
+        return;
+
+    const auto needed = sleep_count * multiplier - allowedLead;
     const auto generation = gate_generation;
-    // A stopped or delayed marker stream must catch up before it can stall another frame.
     if (!al2_mfg_gate_cv.wait_for(lock, std::chrono::milliseconds(40),
-                                  [&] { return gate_generation != generation || last_present_end_id >= frameId - 1; }))
-        resume_after_present = frameId - 1;
+                                  [&] { return gate_generation != generation || present_count_completed >= needed; }))
+    {
+        resume_after_present = needed;
+        sleep_count = present_count_completed / multiplier;
+    }
 }
 } // namespace
 
 // private
 bool InputCommon::deinit_current_tech()
 {
-    al2_mfg_gate_active.store(false);
-    reset_al2_mfg_gate();
+    set_al2_mfg_multiplier(0);
     // currently_active_tech becomes nullptr
     // but we need to wait for all users of the old one to release
     auto old_tech = currently_active_tech.exchange(nullptr);
@@ -702,8 +721,8 @@ InputResult InputCommon::sleep(const InputContext& inputContext, IUnknown* pDevi
         const auto start = std::chrono::steady_clock::now();
         current_tech->sleep(frame_id);
 
-        if (frame_id && current_tech->get_mode() == LowLatencyMode::AntiLag2 && current_tech->is_enabled())
-            wait_for_previous_present(*frame_id);
+        if (current_tech->get_mode() == LowLatencyMode::AntiLag2 && current_tech->is_enabled())
+            wait_for_previous_present();
 
         last_sleep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
@@ -740,8 +759,6 @@ InputResult InputCommon::set_marker(const InputContext& inputContext, IUnknown* 
 
     if (marker_params.marker_type == MarkerType::PRESENT_START)
         last_present_start_frame_id = marker_params.frame_id;
-    else if (marker_params.marker_type == MarkerType::PRESENT_END)
-        notify_present_end_marker(marker_params.frame_id);
 
     // Without frame ids there's nothing to report, the overlay's timings need them
     if (!inputContext.noFrameId)
@@ -1408,6 +1425,26 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
     }
 }
 
+void InputCommon::on_swapchain_present_complete()
+{
+    if (al2_mfg_multiplier.load() == 0)
+        return;
+
+    {
+        std::scoped_lock lock(al2_mfg_gate_mutex);
+        if (al2_mfg_multiplier.load() == 0)
+            return;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_present_time >= present_lifetime)
+            reset_counts_locked();
+        ++present_count_completed;
+        last_present_time = now;
+        present_thread = std::this_thread::get_id();
+    }
+    al2_mfg_gate_cv.notify_all();
+}
+
 void InputCommon::dlssg_present()
 {
     // Only the present thread calls this
@@ -1545,14 +1582,15 @@ void InputCommon::update()
     else if (own_dlssg_interp_count.load() != 0)
         own_dlssg_interp_count.store(0);
 
-    const bool gateActive = current_tech && current_tech->get_mode() == LowLatencyMode::AntiLag2 &&
-                            !InputXeLL::IsNative() && current_tech->is_enabled() && effective_dlssg_interp_count() > 1;
-    if (al2_mfg_gate_active.load() != gateActive)
+    uint32_t gateMultiplier = 0;
+    if (current_tech && current_tech->get_mode() == LowLatencyMode::AntiLag2 && !InputXeLL::IsNative() &&
+        current_tech->is_enabled())
     {
-        al2_mfg_gate_active.store(gateActive);
-        if (!gateActive)
-            reset_al2_mfg_gate();
+        const int generated = effective_dlssg_interp_count();
+        if (generated > 1)
+            gateMultiplier = static_cast<uint32_t>(generated) + 1;
     }
+    set_al2_mfg_multiplier(gateMultiplier);
 
     bool active = false;
     ++present_count;

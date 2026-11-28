@@ -71,7 +71,9 @@ inline HRESULT AntiLag2::al2_sleep()
     return result;
 }
 
-// HACK: To make AL2 somewhat work with MFG
+// Keep AntiLag 2's driver state synchronized under 3x/4x+ MFG:
+// Every generated frame must leave SetFrameGenFrameType(true) as the final state before Present(),
+// and only the single real frame per batch may leave SetFrameGenFrameType(false).
 void AntiLag2::set_fg_type(bool interpolated, uint64_t frame_id)
 {
     if (pending_driver_reset.load(std::memory_order_acquire))
@@ -83,11 +85,17 @@ void AntiLag2::set_fg_type(bool interpolated, uint64_t frame_id)
 
     const bool afterGenerated = std::exchange(previous_interpolated, interpolated);
 
-    if (afterGenerated || interpolated)
-        AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, true);
+    if (interpolated)
+    {
+        if (afterGenerated)
+            AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, false);
 
-    if (afterGenerated || !interpolated)
+        AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, true);
+    }
+    else
+    {
         AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, false);
+    }
 }
 
 void AntiLag2::reset_fg_state()
