@@ -55,6 +55,10 @@ DWORD present_thread_id = 0;
 std::chrono::steady_clock::time_point last_present_time {};
 constexpr auto present_lifetime = std::chrono::milliseconds(250);
 
+// Frame id and thread of the game's latest DLSSG OUT_OF_BAND_PRESENT_START marker, see dlssg_present()
+std::atomic_uint64_t dlssg_oob_frame_id { 0 };
+std::atomic<DWORD> dlssg_oob_present_tid { 0 };
+
 void reset_counts_locked()
 {
     sleep_count = 0;
@@ -71,6 +75,8 @@ void reset_al2_mfg_gate()
         std::scoped_lock lock(al2_mfg_gate_mutex);
         reset_counts_locked();
     }
+    dlssg_oob_present_tid.store(0, std::memory_order_relaxed);
+    dlssg_oob_frame_id.store(0, std::memory_order_release);
     al2_mfg_gate_cv.notify_all();
 }
 
@@ -811,10 +817,17 @@ InputResult InputCommon::set_async_marker(const InputContext& inputContext, ID3D
     if (fgOutput == FGOutput::XeFG || (activeOutput == LowLatencyMode::Reflex && fgOutput == FGOutput::FSRFG))
         return InputResult::UsingDifferentInput;
 
-    // The presents give AntiLag 2 the frame types of the game's DLSSG (dlssg_present)
+    // The presents give AntiLag 2 the frame types of the game's DLSSG (dlssg_present).
+    // Capture the batch's frame_id and calling thread so dlssg_present() can resync phase immediately if
+    // Streamline emits a short batch (e.g. 3 presents instead of 4 after closing an in-game menu).
     if (marker_params.marker_type == MarkerType::OUT_OF_BAND_PRESENT_START && !marker_params.interpolated.has_value() &&
         dlssg_types_presents())
     {
+        if (marker_params.frame_id != 0)
+        {
+            dlssg_oob_present_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+            dlssg_oob_frame_id.store(marker_params.frame_id, std::memory_order_release);
+        }
         return InputResult::Ok;
     }
 
@@ -1450,13 +1463,19 @@ void InputCommon::dlssg_present()
 {
     // Only the present thread calls this
     static uint32_t presents = 0;
+    static uint64_t lastPresentedOobFrameId = 0;
+    static uint32_t resyncLogsRemaining = 8;
 
     if (g_dlssgResetPhase.exchange(false, std::memory_order_acq_rel))
+    {
         presents = 0;
+        lastPresentedOobFrameId = 0;
+    }
 
     if (!dlssg_types_presents())
     {
         presents = 0;
+        lastPresentedOobFrameId = 0;
         return;
     }
 
@@ -1469,10 +1488,28 @@ void InputCommon::dlssg_present()
     if (tech->is_reset_pending())
     {
         presents = 0;
+        lastPresentedOobFrameId = 0;
         return;
     }
 
     auto frames = static_cast<uint32_t>(effective_dlssg_interp_count()) + 1;
+
+    // Lock phase to Streamline's OUT_OF_BAND_PRESENT_START frame_id when it arrives on the present thread,
+    // preventing permanent phase drift after short/skipped batches (e.g. menu open/close transitions).
+    const uint64_t oobFrameId = dlssg_oob_frame_id.load(std::memory_order_acquire);
+    const DWORD oobTid = dlssg_oob_present_tid.load(std::memory_order_relaxed);
+    if (oobFrameId != 0 && oobTid == GetCurrentThreadId() && oobFrameId != lastPresentedOobFrameId)
+    {
+        if (lastPresentedOobFrameId != 0 && (presents % frames) != 0 && resyncLogsRemaining > 0)
+        {
+            --resyncLogsRemaining;
+            LOG_INFO("DLSSG present phase resynced on frame {} (previous batch had {} of {} presents)", oobFrameId,
+                     presents % frames, frames);
+        }
+        presents = 0;
+        lastPresentedOobFrameId = oobFrameId;
+    }
+
     bool interpolated = presents++ % frames != 0;
 
     tech->set_async_marker(nullptr, { 0, MarkerType::OUT_OF_BAND_PRESENT_START, interpolated });
