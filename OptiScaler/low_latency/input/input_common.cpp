@@ -1386,6 +1386,8 @@ void InputCommon::fg_frame_type(bool interpolated)
 }
 
 static std::atomic_bool g_dlssgResetPhase { false };
+static std::atomic_bool g_dlssgPostEntryStabilize { false };
+static std::atomic_bool g_dlssgResetResyncLogs { false };
 
 InputCommon::ScopedPresentGuard::ScopedPresentGuard() : tech(currently_active_tech.load())
 {
@@ -1401,29 +1403,44 @@ InputCommon::ScopedPresentGuard::~ScopedPresentGuard()
 
 void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisible)
 {
-    // Only the present thread calls this; covers NvngxFG, DLSSG (Streamline), Upscaler, XeFG, FSRFG, and FlipMeter.
+    // Only the present path calls this; covers NvngxFG, DLSSG (Streamline), Upscaler, XeFG, FSRFG, and FlipMeter.
     static bool wasFgActive = false;
     static int lastInterpCount = 0;
     static bool wasTyping = false;
     static bool wasFocused = true;
     static bool wasMenuVisible = false;
+    static DWORD lastDlssgPresentTid = 0;
+    static bool pendingExitReset = false;
+    static std::chrono::steady_clock::time_point pendingExitResetSince {};
+    constexpr auto exitDrainTimeout = std::chrono::milliseconds(100);
 
+    const DWORD currentTid = GetCurrentThreadId();
     const bool focused = (hWnd == nullptr) || (GetForegroundWindow() == hWnd && !IsIconic(hWnd));
     const bool regainedFocus = !wasFocused && focused;
     wasFocused = focused;
 
     const int interpCount = effective_dlssg_interp_count();
     const int prevInterpCount = std::exchange(lastInterpCount, interpCount);
+    const bool dlssgEntered = prevInterpCount == 0 && interpCount > 0;
     const bool dlssgExited = prevInterpCount > 0 && interpCount == 0;
     const bool dlssgMultiplierChanged = prevInterpCount > 0 && interpCount > 0 && prevInterpCount != interpCount;
     const bool fgExited = std::exchange(wasFgActive, fgActive) && !fgActive;
     const bool menuToggled = std::exchange(wasMenuVisible, menuVisible) != menuVisible;
     const bool typing = dlssg_types_presents();
+    const bool startedTyping = !wasTyping && typing;
     const bool stoppedTyping = std::exchange(wasTyping, typing) && !typing;
 
-    // Never reset AntiLag 2 context on loading stalls or on FG entry (0 -> N), as mid-batch resets
-    // desynchronize dlssg_present() phase from Streamline's real/generated present order.
-    if (regainedFocus || dlssgExited || dlssgMultiplierChanged || fgExited || stoppedTyping || menuToggled)
+    if (interpCount > 0 && typing)
+        lastDlssgPresentTid = currentTid;
+
+    if (dlssgEntered || startedTyping)
+    {
+        pendingExitReset = false;
+        g_dlssgPostEntryStabilize.store(true, std::memory_order_release);
+        g_dlssgResetResyncLogs.store(true, std::memory_order_release);
+    }
+
+    auto triggerReset = []()
     {
         g_dlssgResetPhase.store(true, std::memory_order_release);
         reset_al2_mfg_gate();
@@ -1435,6 +1452,46 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
         {
             tech->reset_fg_state();
             apply_sleep_mode(tech.get());
+        }
+    };
+
+    const bool immediateReset = regainedFocus || dlssgMultiplierChanged || fgExited || menuToggled;
+
+    if (immediateReset)
+    {
+        pendingExitReset = false;
+        triggerReset();
+        return;
+    }
+
+    if (dlssgExited || stoppedTyping)
+    {
+        g_dlssgResetResyncLogs.store(true, std::memory_order_release);
+
+        // When Streamline disables DLSSG (e.g. opening an in-game menu), its async present thread may still
+        // have queued frames to drain before returning to synchronous presenting on the game thread. Defer
+        // the AntiLag 2 context reset until presenting leaves that async thread (or the short drain timeout
+        // elapses) so leftover async presents never hit a freshly initialized context.
+        if (lastDlssgPresentTid != 0 && currentTid == lastDlssgPresentTid)
+        {
+            pendingExitReset = true;
+            pendingExitResetSince = std::chrono::steady_clock::now();
+            return;
+        }
+
+        pendingExitReset = false;
+        triggerReset();
+        return;
+    }
+
+    if (pendingExitReset)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (currentTid != lastDlssgPresentTid || now - pendingExitResetSince >= exitDrainTimeout)
+        {
+            pendingExitReset = false;
+            LOG_INFO("AntiLag2 FG exit reset triggered after async present drain");
+            triggerReset();
         }
     }
 }
@@ -1465,17 +1522,34 @@ void InputCommon::dlssg_present()
     static uint32_t presents = 0;
     static uint64_t lastPresentedOobFrameId = 0;
     static uint32_t resyncLogsRemaining = 8;
+    static bool postEntryResetArmed = false;
+    static uint32_t postEntryStableBatches = 0;
+    static uint64_t skipOobFrameIdAfterReset = 0;
+    constexpr uint32_t requiredStableBatches = 4;
+
+    if (g_dlssgResetResyncLogs.exchange(false, std::memory_order_acq_rel))
+        resyncLogsRemaining = 8;
+
+    if (g_dlssgPostEntryStabilize.exchange(false, std::memory_order_acq_rel))
+    {
+        postEntryResetArmed = true;
+        postEntryStableBatches = 0;
+    }
 
     if (g_dlssgResetPhase.exchange(false, std::memory_order_acq_rel))
     {
         presents = 0;
         lastPresentedOobFrameId = 0;
+        postEntryStableBatches = 0;
     }
 
     if (!dlssg_types_presents())
     {
         presents = 0;
         lastPresentedOobFrameId = 0;
+        postEntryResetArmed = false;
+        postEntryStableBatches = 0;
+        skipOobFrameIdAfterReset = 0;
         return;
     }
 
@@ -1498,13 +1572,56 @@ void InputCommon::dlssg_present()
     // preventing permanent phase drift after short/skipped batches (e.g. menu open/close transitions).
     const uint64_t oobFrameId = dlssg_oob_frame_id.load(std::memory_order_acquire);
     const DWORD oobTid = dlssg_oob_present_tid.load(std::memory_order_relaxed);
-    if (oobFrameId != 0 && oobTid == GetCurrentThreadId() && oobFrameId != lastPresentedOobFrameId)
+    const bool hasOobOnThisThread = oobFrameId != 0 && oobTid == GetCurrentThreadId();
+
+    // If a post-entry driver reset completed mid-batch, wait for the next batch's frame_id before resuming
+    // frame type markers so the new AntiLag 2 context starts cleanly on Present 0.
+    if (skipOobFrameIdAfterReset != 0)
     {
-        if (lastPresentedOobFrameId != 0 && (presents % frames) != 0 && resyncLogsRemaining > 0)
+        if (hasOobOnThisThread && oobFrameId == skipOobFrameIdAfterReset)
+            return;
+
+        skipOobFrameIdAfterReset = 0;
+    }
+
+    if (hasOobOnThisThread && oobFrameId != lastPresentedOobFrameId)
+    {
+        if (lastPresentedOobFrameId != 0)
         {
-            --resyncLogsRemaining;
-            LOG_INFO("DLSSG present phase resynced on frame {} (previous batch had {} of {} presents)", oobFrameId,
-                     presents % frames, frames);
+            if (presents == frames)
+            {
+                if (postEntryResetArmed)
+                    ++postEntryStableBatches;
+            }
+            else
+            {
+                postEntryStableBatches = 0;
+                if ((presents % frames) != 0 && resyncLogsRemaining > 0)
+                {
+                    --resyncLogsRemaining;
+                    LOG_INFO("DLSSG present phase resynced on frame {} (previous batch had {} of {} presents)",
+                             oobFrameId, presents % frames, frames);
+                }
+            }
+
+            // Streamline can drop/merge a transition frame immediately after eOff -> eOn (e.g. closing an
+            // in-game menu), leaving AntiLag 2's internal Update/Present pairing out of sync. Once several
+            // consecutive full batches confirm steady-state pacing, reset AntiLag 2 cleanly at a batch boundary.
+            if (postEntryResetArmed && postEntryStableBatches >= requiredStableBatches)
+            {
+                postEntryResetArmed = false;
+                postEntryStableBatches = 0;
+                skipOobFrameIdAfterReset = oobFrameId;
+                presents = 0;
+                lastPresentedOobFrameId = 0;
+
+                LOG_INFO("DLSSG post-entry stabilized ({} batches of {} presents), resetting AntiLag2 on frame {}",
+                         requiredStableBatches, frames, oobFrameId);
+                reset_al2_mfg_gate();
+                tech->reset_fg_state();
+                apply_sleep_mode(tech.get());
+                return;
+            }
         }
         presents = 0;
         lastPresentedOobFrameId = oobFrameId;
