@@ -729,8 +729,7 @@ InputResult InputCommon::sleep(const InputContext& inputContext, IUnknown* pDevi
     {
         const auto start = std::chrono::steady_clock::now();
         const auto mode = current_tech->get_mode();
-        const bool useMfgGate =
-            mode == LowLatencyMode::AntiLag2 || (mode == LowLatencyMode::XeLL && !xefg_paced());
+        const bool useMfgGate = mode == LowLatencyMode::AntiLag2 || (mode == LowLatencyMode::XeLL && !xefg_paced());
         if (useMfgGate && current_tech->is_enabled())
             wait_for_previous_present();
 
@@ -1744,10 +1743,8 @@ void InputCommon::update()
         own_dlssg_interp_count.store(0);
 
     uint32_t gateMultiplier = 0;
-    const bool useMfgGate =
-        current_tech &&
-        (current_tech->get_mode() == LowLatencyMode::AntiLag2 ||
-         (current_tech->get_mode() == LowLatencyMode::XeLL && !xefg_paced()));
+    const bool useMfgGate = current_tech && (current_tech->get_mode() == LowLatencyMode::AntiLag2 ||
+                                             (current_tech->get_mode() == LowLatencyMode::XeLL && !xefg_paced()));
     if (useMfgGate && !InputXeLL::IsNative() && current_tech->is_enabled())
     {
         const int generated = effective_dlssg_interp_count();
@@ -1879,7 +1876,8 @@ void InputCommon::update()
         }
         else if (fgActive)
         {
-            interval = static_cast<uint32_t>(std::round(1'000'000.0 * (fg->GetInterpolatedFrameCount() + 1) / fpsLimit));
+            interval =
+                static_cast<uint32_t>(std::round(1'000'000.0 * (fg->GetInterpolatedFrameCount() + 1) / fpsLimit));
         }
         else if (dlssgInterpCount > 0)
         {
