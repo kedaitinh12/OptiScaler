@@ -20,7 +20,8 @@ class AntiLag2 : public LowLatencyTech
     std::mutex amdxc64_load_mutex;
     uint64_t amdxc64_load_times = 0;
 
-    uint32_t minimum_interval_us = 0;
+    std::atomic_uint32_t minimum_interval_us { 0 };
+    std::atomic_uint64_t next_frame_timestamp { 0 };
 
     uint64_t last_sleep_framecount = 0;
     uint64_t simulation_framecount = 0;
@@ -29,6 +30,7 @@ class AntiLag2 : public LowLatencyTech
     uint64_t previous_oob_frame_id = INVALID_ID;
     bool previous_interpolated = false;
 
+    void pace_frame_limit();
     HRESULT al2_sleep();
 
   public:
@@ -41,10 +43,10 @@ class AntiLag2 : public LowLatencyTech
     LowLatencyMode get_mode() override { return LowLatencyMode::AntiLag2; };
     void* get_tech_context() override;
     void set_fg_type(bool interpolated, uint64_t frame_id) override;
-    void reset_fg_state() override;
+    void reset_fg_state(bool hard_reset = true) override;
     bool is_reset_pending() const override { return pending_driver_reset.load(std::memory_order_acquire); };
-    void on_present_begin() override { dx12_ctx_mutex.lock_shared(); };
-    void on_present_end() override { dx12_ctx_mutex.unlock_shared(); };
+    void on_present_begin() override;
+    void on_present_end() override;
     void set_low_latency_override(ForceReflex low_latency_override) override
     {
         this->low_latency_override = low_latency_override;

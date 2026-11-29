@@ -3,31 +3,55 @@
 #include <nvapi/fakenvapi/log.h>
 #include <hooks/Amdxc64_Hooks.h>
 
+namespace
+{
+// Track per-thread shared_lock nesting so nested set_fg_type()/PRESENT_START inside IDXGISwapChain::Present
+// never re-acquire Windows SRWLOCK while another thread waits on unique_lock (prevents SRW deadlock).
+thread_local uint32_t t_al2PresentLockDepth = 0;
+} // namespace
+
+void AntiLag2::on_present_begin()
+{
+    if (t_al2PresentLockDepth++ == 0)
+        dx12_ctx_mutex.lock_shared();
+}
+
+void AntiLag2::on_present_end()
+{
+    if (t_al2PresentLockDepth > 0 && --t_al2PresentLockDepth == 0)
+        dx12_ctx_mutex.unlock_shared();
+}
+
+void AntiLag2::pace_frame_limit()
+{
+    const uint64_t interval_ns = 1000ULL * minimum_interval_us.load(std::memory_order_relaxed);
+    if (interval_ns == 0)
+    {
+        next_frame_timestamp.store(0, std::memory_order_relaxed);
+        return;
+    }
+
+    const uint64_t now = Util::GetTimestamp();
+    const uint64_t target = next_frame_timestamp.load(std::memory_order_relaxed);
+
+    // Behind schedule (or way ahead after a cap/FG/menu change), re-anchor from now instead of catching up
+    if (target <= now || target - now > interval_ns)
+    {
+        next_frame_timestamp.store(now + interval_ns, std::memory_order_relaxed);
+        return;
+    }
+
+    if (auto res = eepy(static_cast<int64_t>(target - now)); res)
+        LOG_ERROR("Sleep command failed: {}", res);
+
+    next_frame_timestamp.store(target + interval_ns, std::memory_order_relaxed);
+}
+
 inline HRESULT AntiLag2::al2_sleep()
 {
-    int max_fps = 0;
-
-    // TODO: test more, config for this?
-
-    // if (effective_fg_state && minimum_interval_us != 0) {
-    //     static uint64_t previous_frame_time = 0;
-    //     uint64_t current_time = Util::GetTimestamp();
-    //     uint64_t frame_time = current_time - previous_frame_time;
-    //     if (frame_time < 1000 * minimum_interval_us) {
-    //         if (auto res = eepy(minimum_interval_us * 1000 - frame_time); res)
-    //             LOG_ERROR("Sleep command failed: {}", res);
-    //     }
-    //     previous_frame_time = Util::GetTimestamp();
-    // } else {
-    //     max_fps = minimum_interval_us > 0 ? (int) std::round(1000000.0f / minimum_interval_us) : 0;
-    // }
-    max_fps = minimum_interval_us > 0 ? (int) std::round(1000000.0f / minimum_interval_us) : 0;
-
     HRESULT result = {};
 
-    // auto pre_sleep = Util::GetTimestamp();
-
-    if (pending_driver_reset.load(std::memory_order_acquire))
+    if (pending_driver_reset.load(std::memory_order_acquire) && t_al2PresentLockDepth == 0)
     {
         std::unique_lock lock(dx12_ctx_mutex);
         if (pending_driver_reset.load(std::memory_order_acquire))
@@ -49,18 +73,25 @@ inline HRESULT AntiLag2::al2_sleep()
                     LOG_WARN("FSR Anti-Lag 2.0 DX12 context reset failed: 0x{:X}", (UINT) reinitHr);
             }
 
+            next_frame_timestamp.store(0, std::memory_order_relaxed);
             // Clear only after Initialize() finishes so dlssg_present() holds phase at 0 until the new context is
             // ready.
             pending_driver_reset.store(false, std::memory_order_release);
         }
     }
 
+    // Pace to exact microsecond interval BEFORE AntiLag2::Update(..., 0) so AL2 anchors CPU-frame-start
+    // right at wake-up (matching RTSS NVIDIA Reflex sleep pacing) without integer max_fps quantization on MFG.
+    pace_frame_limit();
+
     {
-        std::shared_lock lock(dx12_ctx_mutex);
+        std::shared_lock lock(dx12_ctx_mutex, std::defer_lock);
+        if (t_al2PresentLockDepth == 0)
+            lock.lock();
         if (dx12_ctx.m_pAntiLagAPI)
-            result = AMD::AntiLag2DX12::Update(&dx12_ctx, is_enabled(), max_fps);
+            result = AMD::AntiLag2DX12::Update(&dx12_ctx, is_enabled(), 0);
         else if (dx11_ctx.m_pAntiLagAPI)
-            result = AMD::AntiLag2DX11::Update(&dx11_ctx, is_enabled(), max_fps);
+            result = AMD::AntiLag2DX11::Update(&dx11_ctx, is_enabled(), 0);
     }
 
     // log_event("al2_sleep", "{}", Util::GetTimestamp() - pre_sleep);
@@ -79,7 +110,9 @@ void AntiLag2::set_fg_type(bool interpolated, uint64_t frame_id)
     if (pending_driver_reset.load(std::memory_order_acquire))
         return;
 
-    std::shared_lock lock(dx12_ctx_mutex);
+    std::shared_lock lock(dx12_ctx_mutex, std::defer_lock);
+    if (t_al2PresentLockDepth == 0)
+        lock.lock();
     if (!dx12_ctx.m_pAntiLagAPI)
         return;
 
@@ -92,12 +125,18 @@ void AntiLag2::set_fg_type(bool interpolated, uint64_t frame_id)
         AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, false);
 }
 
-void AntiLag2::reset_fg_state()
+void AntiLag2::reset_fg_state(bool hard_reset)
 {
     previous_interpolated = false;
     previous_oob_frame_id = INVALID_ID;
+    next_frame_timestamp.store(0, std::memory_order_relaxed);
 
-    std::shared_lock lock(dx12_ctx_mutex);
+    if (!hard_reset)
+        return;
+
+    std::shared_lock lock(dx12_ctx_mutex, std::defer_lock);
+    if (t_al2PresentLockDepth == 0)
+        lock.lock();
     if (dx12_ctx.m_pAntiLagAPI && dx12_device != nullptr)
         pending_driver_reset.store(true, std::memory_order_release);
 }
@@ -159,6 +198,8 @@ bool AntiLag2::init(IUnknown* pDevice)
 void AntiLag2::deinit()
 {
     pending_driver_reset.store(false, std::memory_order_release);
+    minimum_interval_us.store(0, std::memory_order_relaxed);
+    next_frame_timestamp.store(0, std::memory_order_relaxed);
 
     {
         std::unique_lock lock(dx12_ctx_mutex);
@@ -220,8 +261,11 @@ void AntiLag2::set_sleep_mode(SleepMode* sleep_mode)
     // use_markers_to_optimize
 
     low_latency_enabled = sleep_mode->low_latency_enabled;
-    minimum_interval_us =
-        sleep_mode->minimum_interval_us; // don't convert to fps due to fg fps limit fallback using intervals
+    if (minimum_interval_us.exchange(sleep_mode->minimum_interval_us, std::memory_order_relaxed) !=
+        sleep_mode->minimum_interval_us)
+    {
+        next_frame_timestamp.store(0, std::memory_order_relaxed);
+    }
 }
 
 void AntiLag2::sleep(std::optional<uint32_t> frame_id)
@@ -255,7 +299,9 @@ void AntiLag2::set_marker(IUnknown* pDevice, const MarkerParams& marker_params)
     case MarkerType::PRESENT_START:
         if (!pending_driver_reset.load(std::memory_order_acquire))
         {
-            std::shared_lock lock(dx12_ctx_mutex);
+            std::shared_lock lock(dx12_ctx_mutex, std::defer_lock);
+            if (t_al2PresentLockDepth == 0)
+                lock.lock();
             if (dx12_ctx.m_pAntiLagAPI)
                 AMD::AntiLag2DX12::MarkEndOfFrameRendering(&dx12_ctx);
         }

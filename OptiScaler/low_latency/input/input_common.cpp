@@ -58,6 +58,7 @@ constexpr auto present_lifetime = std::chrono::milliseconds(250);
 // Frame id and thread of the game's latest DLSSG OUT_OF_BAND_PRESENT_START marker, see dlssg_present()
 std::atomic_uint64_t dlssg_oob_frame_id { 0 };
 std::atomic<DWORD> dlssg_oob_present_tid { 0 };
+std::atomic_bool g_seenStreamlineActive { false };
 
 void reset_counts_locked()
 {
@@ -122,7 +123,7 @@ void wait_for_previous_present()
 
     const auto needed = sleep_count * multiplier - allowedLead;
     const auto generation = gate_generation;
-    if (!al2_mfg_gate_cv.wait_for(lock, std::chrono::milliseconds(25),
+    if (!al2_mfg_gate_cv.wait_for(lock, std::chrono::milliseconds(12),
                                   [&] { return gate_generation != generation || present_count_completed >= needed; }))
     {
         resume_after_present = needed;
@@ -135,6 +136,7 @@ void wait_for_previous_present()
 bool InputCommon::deinit_current_tech()
 {
     set_al2_mfg_multiplier(0);
+    g_seenStreamlineActive.store(false, std::memory_order_relaxed);
     // currently_active_tech becomes nullptr
     // but we need to wait for all users of the old one to release
     auto old_tech = currently_active_tech.exchange(nullptr);
@@ -726,7 +728,10 @@ InputResult InputCommon::sleep(const InputContext& inputContext, IUnknown* pDevi
     if (auto current_tech = currently_active_tech.load())
     {
         const auto start = std::chrono::steady_clock::now();
-        if (current_tech->get_mode() == LowLatencyMode::AntiLag2 && current_tech->is_enabled())
+        const auto mode = current_tech->get_mode();
+        const bool useMfgGate =
+            mode == LowLatencyMode::AntiLag2 || (mode == LowLatencyMode::XeLL && !xefg_paced());
+        if (useMfgGate && current_tech->is_enabled())
             wait_for_previous_present();
 
         current_tech->sleep(frame_id);
@@ -1344,12 +1349,11 @@ void InputCommon::fg_output_present(ID3D12CommandQueue* presentQueue, bool prese
 // each batch as the real frame. OptiScaler's XeFG sets it in fg_output_present, its real frame is the last of a batch.
 static int effective_dlssg_interp_count()
 {
-    static std::atomic_bool seenStreamlineActive { false };
     const auto& state = State::Instance();
-    const auto slMode = state.dlssgLastSetMode;
+    const auto slMode = state.dlssgLastSetMode.load(std::memory_order_relaxed);
 
     if (slMode != sl::DLSSGMode::eOff)
-        seenStreamlineActive.store(true, std::memory_order_relaxed);
+        g_seenStreamlineActive.store(true, std::memory_order_relaxed);
 
     // When OptiScaler's own DLSSG output is active (FGInput: Upscaler), CurrentFG() tracks the live multiplier.
     if (state.activeFgOutput == FGOutput::DLSSG)
@@ -1361,7 +1365,7 @@ static int effective_dlssg_interp_count()
     // Streamline sets eOff immediately when entering in-game menus, whereas DlssgDetectedInterpolationCount()
     // stays non-zero for 6 non-FG frames (evalWithoutFG == 6). Clear immediately so AntiLag 2 never receives
     // interpolated frame types on real menu presents.
-    if (seenStreamlineActive.load(std::memory_order_relaxed) && slMode == sl::DLSSGMode::eOff)
+    if (g_seenStreamlineActive.load(std::memory_order_relaxed) && slMode == sl::DLSSGMode::eOff)
         return 0;
 
     return state.DlssgDetectedInterpolationCount();
@@ -1440,7 +1444,9 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
         g_dlssgResetResyncLogs.store(true, std::memory_order_release);
     }
 
-    auto triggerReset = []()
+    // hard: also re-create the AntiLag 2 driver context. Menu toggles and MFG multiplier changes only need the
+    // phase, gate and pacer state cleared (soft), a context re-init there costs a hitch for nothing.
+    auto triggerReset = [](bool hard)
     {
         g_dlssgResetPhase.store(true, std::memory_order_release);
         reset_al2_mfg_gate();
@@ -1450,7 +1456,7 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
 
         if (auto tech = currently_active_tech.load(); tech != nullptr)
         {
-            tech->reset_fg_state();
+            tech->reset_fg_state(hard);
             apply_sleep_mode(tech.get());
         }
     };
@@ -1460,7 +1466,7 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
     if (immediateReset)
     {
         pendingExitReset = false;
-        triggerReset();
+        triggerReset(regainedFocus || fgExited);
         return;
     }
 
@@ -1480,7 +1486,7 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
         }
 
         pendingExitReset = false;
-        triggerReset();
+        triggerReset(true);
         return;
     }
 
@@ -1491,7 +1497,7 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
         {
             pendingExitReset = false;
             LOG_INFO("AntiLag2 FG exit reset triggered after async present drain");
-            triggerReset();
+            triggerReset(true);
         }
     }
 }
@@ -1738,8 +1744,11 @@ void InputCommon::update()
         own_dlssg_interp_count.store(0);
 
     uint32_t gateMultiplier = 0;
-    if (current_tech && current_tech->get_mode() == LowLatencyMode::AntiLag2 && !InputXeLL::IsNative() &&
-        current_tech->is_enabled())
+    const bool useMfgGate =
+        current_tech &&
+        (current_tech->get_mode() == LowLatencyMode::AntiLag2 ||
+         (current_tech->get_mode() == LowLatencyMode::XeLL && !xefg_paced()));
+    if (useMfgGate && !InputXeLL::IsNative() && current_tech->is_enabled())
     {
         const int generated = effective_dlssg_interp_count();
         if (generated > 1)
@@ -1773,12 +1782,13 @@ void InputCommon::update()
     {
         bool xefgPaced = xefg_paced();
 
-        // LatencyFlex and XeLL without XeFG fall apart with more than 1 generated DLSSG frame, AntiLag 2 only with
-        // Dynamic MFG (its frame types come from the presents, dlssg_present). Only when it starts, Force State can be
+        // LatencyFlex falls apart with more than 1 generated DLSSG frame; AntiLag 2 and XeLL (with MFG present gate
+        // and microsecond sleep pacing) only need disabling on Dynamic MFG. Only when it starts, Force State can be
         // changed back afterwards. The FPS Limiter doesn't care.
         static bool lastMultiFrame = false;
-        bool multiFrame = state.dlssgLastSetMode == sl::DLSSGMode::eDynamic ||
-                          (state.DlssgDetectedInterpolationCount() > 1 && activeOutput != LowLatencyMode::AntiLag2);
+        bool multiFrame = state.dlssgLastSetMode.load(std::memory_order_relaxed) == sl::DLSSGMode::eDynamic ||
+                          (state.DlssgDetectedInterpolationCount() > 1 && activeOutput != LowLatencyMode::AntiLag2 &&
+                           activeOutput != LowLatencyMode::XeLL);
 
         // Another XeFG behind DLSSG (DLSS Enabler's) knows its frames too, turning XeLL off under it hangs the GPU
         auto lastMarker = xefg_marker_present.load();
@@ -1818,8 +1828,13 @@ void InputCommon::update()
         // Vulkan's Reflex has no hooks to limit through, its sleep mode limits without low latency too. It needs the
         // swapchain though, with FSR-FG's swapchain OptiScaler's own limiter takes over in present.
         // The FPS Limiter is only a limiter, it ignores the game's state but can be force disabled.
-        if (mode == LowLatencyMode::AntiLag2 || mode == LowLatencyMode::XeLL || mode == LowLatencyMode::LatencyFlex ||
-            mode == LowLatencyMode::AntiLagVk)
+        if (mode == LowLatencyMode::AntiLag2 || (mode == LowLatencyMode::XeLL && !xefg_paced()))
+        {
+            // Microsecond pacer in AntiLag2 / non-XeFG XeLL honors the FPS limit even when low-latency is disabled
+            active = true;
+        }
+        else if (mode == LowLatencyMode::XeLL || mode == LowLatencyMode::LatencyFlex ||
+                 mode == LowLatencyMode::AntiLagVk)
         {
             active = current_tech->is_enabled();
         }
@@ -1864,16 +1879,16 @@ void InputCommon::update()
         }
         else if (fgActive)
         {
-            interval *= fg->GetInterpolatedFrameCount() + 1;
+            interval = static_cast<uint32_t>(std::round(1'000'000.0 * (fg->GetInterpolatedFrameCount() + 1) / fpsLimit));
         }
         else if (dlssgInterpCount > 0)
         {
-            interval *= dlssgInterpCount + 1;
+            interval = static_cast<uint32_t>(std::round(1'000'000.0 * (dlssgInterpCount + 1) / fpsLimit));
         }
         else if (activeInput == LowLatencyInput::AntiLag2 && reports_frame_generation(LowLatencyInput::AntiLag2))
         {
             // TODO: The game's FSR-FG as one generated frame, count AntiLag 2's interpolated presents for more
-            interval *= 2;
+            interval = static_cast<uint32_t>(std::round(2'000'000.0 / fpsLimit));
         }
     }
 

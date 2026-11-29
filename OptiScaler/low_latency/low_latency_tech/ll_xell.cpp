@@ -7,10 +7,41 @@
 #include <nvapi/fakenvapi/log.h>
 #include <wrl/client.h>
 
+void XeLL::pace_frame_limit()
+{
+    const uint64_t interval_ns = 1000ULL * pacer_interval_us.load(std::memory_order_relaxed);
+    if (interval_ns == 0)
+    {
+        next_frame_timestamp.store(0, std::memory_order_relaxed);
+        return;
+    }
+
+    const uint64_t now = Util::GetTimestamp();
+    const uint64_t target = next_frame_timestamp.load(std::memory_order_relaxed);
+
+    // Behind schedule (or way ahead after a cap/FG/menu change), re-anchor from now instead of catching up
+    if (target <= now || target - now > interval_ns)
+    {
+        next_frame_timestamp.store(now + interval_ns, std::memory_order_relaxed);
+        return;
+    }
+
+    if (auto res = eepy(static_cast<int64_t>(target - now)); res)
+        LOG_ERROR("Sleep command failed: {}", res);
+
+    next_frame_timestamp.store(target + interval_ns, std::memory_order_relaxed);
+}
+
 void XeLL::xell_sleep(uint32_t frame_id)
 {
+    if (markers_only)
+        return;
+
+    if (!forced_mode)
+        pace_frame_limit();
+
     // Don't call XeLL when trying to disable XeLL with XeFG active, or when another output does the sleeping
-    if (!markers_only && (!forced_mode || is_enabled()))
+    if (!forced_mode || is_enabled())
     {
         LOG_TRACE_LOWLATENCY("Sleeping with frame_id: {}", frame_id);
         o_xellSleep(xell_context, frame_id);
@@ -64,6 +95,8 @@ bool XeLL::init(IUnknown* pDevice)
 
 void XeLL::deinit()
 {
+    pacer_interval_us.store(0, std::memory_order_relaxed);
+    next_frame_timestamp.store(0, std::memory_order_relaxed);
     o_xellDestroyContext(xell_context);
 
     // Held while the context lives
@@ -78,8 +111,9 @@ void XeLL::deinit()
 
 void* XeLL::get_tech_context() { return xell_context; }
 
-void XeLL::reset_fg_state()
+void XeLL::reset_fg_state(bool /*hard_reset*/)
 {
+    next_frame_timestamp.store(0, std::memory_order_relaxed);
     std::scoped_lock lock(sleep_mode_mutex);
     last_low_latency_mode = UINT32_MAX;
     last_minimum_interval_us = UINT32_MAX;
@@ -108,13 +142,26 @@ void XeLL::set_sleep_mode(SleepMode* sleep_mode)
     else
         xell_sleep_params.bLowLatencyMode = is_enabled();
 
-    xell_sleep_params.minimumIntervalUs = sleep_mode->minimum_interval_us;
     xell_sleep_params.bLowLatencyBoost = sleep_mode->low_latency_boost;
 
+    uint32_t effective_interval_us = sleep_mode->minimum_interval_us;
     // With ForceXeLL we have FG enabled but not actually working
     // but their FPS limit thinks that the FG is working
     if (Config::Instance()->ForceXeLL.value_or_default())
-        xell_sleep_params.minimumIntervalUs /= 2;
+        effective_interval_us /= 2;
+
+    if (!forced_mode && !markers_only)
+    {
+        if (pacer_interval_us.exchange(effective_interval_us, std::memory_order_relaxed) != effective_interval_us)
+            next_frame_timestamp.store(0, std::memory_order_relaxed);
+        xell_sleep_params.minimumIntervalUs = 0;
+    }
+    else
+    {
+        pacer_interval_us.store(0, std::memory_order_relaxed);
+        next_frame_timestamp.store(0, std::memory_order_relaxed);
+        xell_sleep_params.minimumIntervalUs = effective_interval_us;
+    }
 
     std::scoped_lock lock(sleep_mode_mutex);
     if (xell_sleep_params.bLowLatencyMode != last_low_latency_mode ||
@@ -199,6 +246,7 @@ void XeLL::set_async_marker(IUnknown* pCommandQueue, const MarkerParams& marker_
 void XeLL::sleep(std::optional<uint32_t> frame_id)
 {
     uint64_t target_id = 0;
+    const uint64_t prev_sleep_id = sleep_last_id.load(std::memory_order_relaxed);
     if (frame_id.has_value())
     {
         target_id = frame_id.value();
@@ -208,6 +256,9 @@ void XeLL::sleep(std::optional<uint32_t> frame_id)
         // This can either be better than sleeping in XELL_SIMULATION_START
         // or be a total mess if +1 is not correct
         target_id = simulation_start_last_id.load(std::memory_order_relaxed) + 1;
+        // Keep frame_id monotonic when Reflex/RTSS injects Sleep without SIMULATION_START advancing first
+        if (prev_sleep_id != 0 && target_id <= prev_sleep_id)
+            target_id = prev_sleep_id + 1;
     }
 
     sleep_last_id.store(target_id, std::memory_order_relaxed);

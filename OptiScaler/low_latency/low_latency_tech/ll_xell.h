@@ -26,6 +26,10 @@ class XeLL : public LowLatencyTech
     // XeFG's own context next to a Reflex or AntiLag 2 output: it gets the game's markers and never sleeps
     bool markers_only = false;
 
+    // Microsecond-precise frame pacer used when XeLL is NOT natively pacing OptiScaler's XeFG (e.g. DLSSG/MFG)
+    std::atomic_uint32_t pacer_interval_us { 0 };
+    std::atomic_uint64_t next_frame_timestamp { 0 };
+
     decltype(&xellDestroyContext) o_xellDestroyContext = nullptr;
     decltype(&xellSetSleepMode) o_xellSetSleepMode = nullptr;
     decltype(&xellGetSleepMode) o_xellGetSleepMode = nullptr;
@@ -36,6 +40,7 @@ class XeLL : public LowLatencyTech
     decltype(&xellGetFramesReports) o_xellGetFramesReports = nullptr;
     decltype(&xellD3D12CreateContext) o_xellD3D12CreateContext = nullptr;
 
+    void pace_frame_limit();
     void xell_sleep(uint32_t frame_id);
     void add_marker(uint32_t frame_id, xell_latency_marker_type_t marker);
 
@@ -64,7 +69,7 @@ class XeLL : public LowLatencyTech
     LowLatencyMode get_mode() override { return LowLatencyMode::XeLL; };
     void* get_tech_context() override;
     void set_fg_type(bool interpolated, uint64_t frame_id) override {}; // Not used by XeLL
-    void reset_fg_state() override;
+    void reset_fg_state(bool hard_reset = true) override;
     void set_low_latency_override(ForceReflex low_latency_override) override
     {
         this->low_latency_override = low_latency_override;
