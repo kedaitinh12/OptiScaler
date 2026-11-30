@@ -205,12 +205,27 @@ void XeLL::set_sleep_mode(SleepMode* sleep_mode)
 
     if (!forced_mode && !markers_only)
     {
-        if (pacer_interval_us.exchange(effective_interval_us, std::memory_order_relaxed) != effective_interval_us)
+        // Double cap (DriverLock), like AntiLag 2's driver lock: the limit in whole real FPS, which rounds the
+        // interval up a bit (185 FPS at 4x: 46 instead of 46.25 real FPS). Capped exactly at what the GPU does,
+        // frames queued across an FG off -> on transition (in-game menu) never drain and latency stays ~60 ms;
+        // the slack drains them. XeLL's own limiter and the pacer both get it.
+        uint32_t pacer_us = effective_interval_us;
+
+        if (Config::Instance()->FramerateDriverLock.value_or_default() && effective_interval_us > 0)
+        {
+            // Rounded down so there is always slack (the 0.01 keeps an exact 185 at 185)
+            const auto wholeFps = std::max(1.0, std::floor(1'000'000.0 / effective_interval_us + 0.01));
+            pacer_us = static_cast<uint32_t>(std::round(1'000'000.0 / wholeFps));
+            xell_sleep_params.minimumIntervalUs = pacer_us;
+        }
+
+        if (pacer_interval_us.exchange(pacer_us, std::memory_order_relaxed) != pacer_us)
+        {
             next_frame_timestamp.store(0, std::memory_order_relaxed);
 
-        // Double cap (DriverLock): XeLL's own limiter gets the interval too, like RTSS's NVIDIA Reflex mode
-        xell_sleep_params.minimumIntervalUs =
-            Config::Instance()->FramerateDriverLock.value_or_default() ? effective_interval_us : 0;
+            if (pacer_us != effective_interval_us)
+                LOG_INFO("XeLL driver lock: {} us ({} us limit in whole FPS)", pacer_us, effective_interval_us);
+        }
     }
     else
     {
