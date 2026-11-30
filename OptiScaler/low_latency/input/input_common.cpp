@@ -1461,6 +1461,22 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
         }
     };
 
+    // XeLL doesn't type DLSSG's presents, so dlssg_present never resets it at a batch boundary once DLSSG is steady
+    // again like AntiLag 2. Hard reset it after a few batches: the context is re-created and drops what queued up
+    // across the eOff -> eOn transition (in-game menu), latency otherwise stays high.
+    static uint32_t untypedPostEntryPresents = 0;
+    if (dlssgEntered && !typing && activeOutput == LowLatencyMode::XeLL && !xefg_paced())
+        untypedPostEntryPresents = 8 * static_cast<uint32_t>(interpCount + 1);
+    else if (interpCount == 0 || typing)
+        untypedPostEntryPresents = 0;
+
+    if (untypedPostEntryPresents > 0 && --untypedPostEntryPresents == 0)
+    {
+        LOG_INFO("DLSSG post-entry stabilized, hard resetting {}", magic_enum::enum_name(activeOutput));
+        triggerReset(true);
+        return;
+    }
+
     if (dlssgExited || stoppedTyping)
     {
         g_dlssgResetResyncLogs.store(true, std::memory_order_release);

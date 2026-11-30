@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <shared_mutex>
 
 #include <xell_d3d12.h>
 #include "low_latency/input/input_xell.h"
@@ -22,6 +23,16 @@ class XeLL : public LowLatencyTech
     uint32_t last_low_latency_mode = UINT32_MAX;
     uint32_t last_minimum_interval_us = UINT32_MAX;
     uint32_t last_low_latency_boost = UINT32_MAX;
+    // Sent again to a re-created context
+    xell_sleep_params_t last_sent_params {};
+    bool has_sent_params = false;
+
+    // Hard reset: the context is re-created on the sleep thread, like AntiLag 2's driver context, so frames queued
+    // across an FG off -> on transition (in-game menu) don't stay in XeLL's latency model. Shared by every call on
+    // xell_context, unique while it's re-created.
+    mutable std::shared_mutex context_mutex;
+    std::atomic_bool pending_context_reset { false };
+    void recreate_context();
 
     // XeFG's own context next to a Reflex or AntiLag 2 output: it gets the game's markers and never sleeps
     bool markers_only = false;
@@ -70,6 +81,7 @@ class XeLL : public LowLatencyTech
     void* get_tech_context() override;
     void set_fg_type(bool interpolated, uint64_t frame_id) override {}; // Not used by XeLL
     void reset_fg_state(bool hard_reset = true) override;
+    bool is_reset_pending() const override { return pending_context_reset.load(std::memory_order_acquire); };
     void set_low_latency_override(ForceReflex low_latency_override) override
     {
         this->low_latency_override = low_latency_override;
