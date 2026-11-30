@@ -22,6 +22,8 @@ class AntiLag2 : public LowLatencyTech
 
     std::atomic_uint32_t minimum_interval_us { 0 };
     std::atomic_uint64_t next_frame_timestamp { 0 };
+    // FPS limit for the driver's own limiter (Update's max FPS), 0 = only the microsecond pacer
+    std::atomic_int driver_max_fps { 0 };
 
     uint64_t last_sleep_framecount = 0;
     uint64_t simulation_framecount = 0;

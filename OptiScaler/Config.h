@@ -805,8 +805,9 @@ class Config
 
     // Framerate
     CustomOptional<float> FramerateLimit { 0.0f };
-    // Also space the game's DLSSG presents (generated ones too) by the FPS limit, like RTSS's async limiter
-    CustomOptional<bool> FramerateDlssgPresentPacing { true };
+    // Double cap: also hand the FPS limit to the low latency driver (AntiLag 2 max FPS, XeLL minimum interval), like
+    // RTSS's NVIDIA Reflex limiter mode, on top of OptiScaler's microsecond pacer
+    CustomOptional<bool> FramerateDriverLock { true };
 
     // HDR
     CustomOptional<bool> ForceHDR { false };

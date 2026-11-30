@@ -286,7 +286,7 @@ bool Config::Reload(std::filesystem::path iniPath)
         // Framerate
         {
             FramerateLimit.set_from_config(readFloat("Framerate", "FramerateLimit"));
-            FramerateDlssgPresentPacing.set_from_config(readBool("Framerate", "DlssgPresentPacing"));
+            FramerateDriverLock.set_from_config(readBool("Framerate", "DriverLock"));
         }
 
         // FSR Common
@@ -1611,8 +1611,8 @@ bool Config::SaveIni()
     {
         ini.SetValue("Framerate", "FramerateLimit",
                      GetFloatValue(Instance()->FramerateLimit.value_for_config()).c_str());
-        ini.SetValue("Framerate", "DlssgPresentPacing",
-                     GetBoolValue(Instance()->FramerateDlssgPresentPacing.value_for_config()).c_str());
+        ini.SetValue("Framerate", "DriverLock",
+                     GetBoolValue(Instance()->FramerateDriverLock.value_for_config()).c_str());
     }
 
     // Output Scaling

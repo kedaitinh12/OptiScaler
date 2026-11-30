@@ -4,8 +4,6 @@
 #include "Config.h"
 #include "State.h"
 #include <framegen/IFGFeature.h>
-
-#include <mutex>
 // #include "hooks/D3D11Hooks.h"
 
 // https://learn.microsoft.com/en-us/windows/win32/sync/using-waitable-timer-objects
@@ -99,44 +97,4 @@ void FrameLimit::sleep(bool fgActive)
         }
         previous_frame_time = Util::GetTimestamp();
     }
-}
-
-void FrameLimit::pace_present(uint32_t interval_us)
-{
-    static std::mutex paceMutex;
-    static uint64_t next_present_ns = 0;
-    static uint32_t last_interval_us = 0;
-
-    std::scoped_lock lock(paceMutex);
-
-    if (interval_us == 0)
-    {
-        next_present_ns = 0;
-        last_interval_us = 0;
-        return;
-    }
-
-    const uint64_t interval_ns = 1000ULL * interval_us;
-    const uint64_t now = Util::GetTimestamp();
-
-    // New limit, or far behind / ahead of schedule (hitch, FG or menu change): re-anchor from now, never catch up
-    if (std::exchange(last_interval_us, interval_us) != interval_us || next_present_ns == 0 ||
-        now > next_present_ns + interval_ns || next_present_ns - now > interval_ns)
-    {
-        next_present_ns = now + interval_ns;
-        return;
-    }
-
-    if (now < next_present_ns)
-    {
-        static bool errorLogged = false;
-
-        if (auto res = combined_sleep(static_cast<int64_t>(next_present_ns - now)); res && !errorLogged)
-        {
-            LOG_ERROR("Present pacing sleep failed: {}", res);
-            errorLogged = true;
-        }
-    }
-
-    next_present_ns += interval_ns;
 }

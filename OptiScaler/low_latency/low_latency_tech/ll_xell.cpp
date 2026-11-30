@@ -154,7 +154,10 @@ void XeLL::set_sleep_mode(SleepMode* sleep_mode)
     {
         if (pacer_interval_us.exchange(effective_interval_us, std::memory_order_relaxed) != effective_interval_us)
             next_frame_timestamp.store(0, std::memory_order_relaxed);
-        xell_sleep_params.minimumIntervalUs = 0;
+
+        // Double cap (DriverLock): XeLL's own limiter gets the interval too, like RTSS's NVIDIA Reflex mode
+        xell_sleep_params.minimumIntervalUs =
+            Config::Instance()->FramerateDriverLock.value_or_default() ? effective_interval_us : 0;
     }
     else
     {

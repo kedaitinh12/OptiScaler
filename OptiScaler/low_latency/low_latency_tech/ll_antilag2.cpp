@@ -80,18 +80,22 @@ inline HRESULT AntiLag2::al2_sleep()
         }
     }
 
-    // Pace to exact microsecond interval BEFORE AntiLag2::Update(..., 0) so AL2 anchors CPU-frame-start
-    // right at wake-up (matching RTSS NVIDIA Reflex sleep pacing) without integer max_fps quantization on MFG.
+    // Pace to exact microsecond interval BEFORE AntiLag2::Update so AL2 anchors CPU-frame-start right at wake-up
     pace_frame_limit();
+
+    // Double cap (DriverLock): the driver's own limiter too, like RTSS's NVIDIA Reflex mode handing the limit to the
+    // driver. It knows the GPU queue and drains frames left over from an FG off -> on transition, which the CPU
+    // pacer alone (same rate as the GPU) never does. AntiLag 2 only takes whole FPS (v10 behavior: round).
+    const int max_fps = driver_max_fps.load(std::memory_order_relaxed);
 
     {
         std::shared_lock lock(dx12_ctx_mutex, std::defer_lock);
         if (t_al2PresentLockDepth == 0)
             lock.lock();
         if (dx12_ctx.m_pAntiLagAPI)
-            result = AMD::AntiLag2DX12::Update(&dx12_ctx, is_enabled(), 0);
+            result = AMD::AntiLag2DX12::Update(&dx12_ctx, is_enabled(), max_fps);
         else if (dx11_ctx.m_pAntiLagAPI)
-            result = AMD::AntiLag2DX11::Update(&dx11_ctx, is_enabled(), 0);
+            result = AMD::AntiLag2DX11::Update(&dx11_ctx, is_enabled(), max_fps);
     }
 
     // log_event("al2_sleep", "{}", Util::GetTimestamp() - pre_sleep);
@@ -199,6 +203,7 @@ void AntiLag2::deinit()
 {
     pending_driver_reset.store(false, std::memory_order_release);
     minimum_interval_us.store(0, std::memory_order_relaxed);
+    driver_max_fps.store(0, std::memory_order_relaxed);
     next_frame_timestamp.store(0, std::memory_order_relaxed);
 
     {
@@ -266,6 +271,14 @@ void AntiLag2::set_sleep_mode(SleepMode* sleep_mode)
     {
         next_frame_timestamp.store(0, std::memory_order_relaxed);
     }
+
+    const bool driverLock = Config::Instance()->FramerateDriverLock.value_or_default();
+    const int maxFps = driverLock && sleep_mode->minimum_interval_us > 0
+                           ? static_cast<int>(std::round(1'000'000.0 / sleep_mode->minimum_interval_us))
+                           : 0;
+
+    if (driver_max_fps.exchange(maxFps, std::memory_order_relaxed) != maxFps)
+        LOG_INFO("FSR Anti-Lag 2.0 driver FPS lock: {}", maxFps);
 }
 
 void AntiLag2::sleep(std::optional<uint32_t> frame_id)
