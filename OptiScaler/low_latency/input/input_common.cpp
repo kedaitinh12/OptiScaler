@@ -1443,8 +1443,9 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
         g_dlssgResetResyncLogs.store(true, std::memory_order_release);
     }
 
-    // hard: also re-create the AntiLag 2 driver context. Menu toggles and MFG multiplier changes only need the
-    // phase, gate and pacer state cleared (soft), a context re-init there costs a hitch for nothing.
+    // hard: also re-create the AntiLag 2 driver context. Opening/closing the OptiScaler menu or changing the MFG
+    // multiplier while DLSSG/FG is active can stall or drop a present mid-batch; a soft reset clears
+    // previous_interpolated without resetting the driver context and desyncs SetFrameGenFrameType/Update pairing.
     auto triggerReset = [](bool hard)
     {
         g_dlssgResetPhase.store(true, std::memory_order_release);
@@ -1459,15 +1460,6 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
             apply_sleep_mode(tech.get());
         }
     };
-
-    const bool immediateReset = regainedFocus || dlssgMultiplierChanged || fgExited || menuToggled;
-
-    if (immediateReset)
-    {
-        pendingExitReset = false;
-        triggerReset(regainedFocus || fgExited);
-        return;
-    }
 
     if (dlssgExited || stoppedTyping)
     {
@@ -1486,6 +1478,36 @@ void InputCommon::on_swapchain_present(HWND hWnd, bool fgActive, bool menuVisibl
 
         pendingExitReset = false;
         triggerReset(true);
+        return;
+    }
+
+    const bool dlssgActiveOrTyping = interpCount > 0 || typing;
+    const bool immediateReset = regainedFocus || dlssgMultiplierChanged || fgExited || menuToggled;
+
+    if (immediateReset)
+    {
+        // Don't cancel a pending async-drain hard exit reset with a menu toggle.
+        if (pendingExitReset && menuToggled && !regainedFocus && !fgExited && !dlssgMultiplierChanged)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (currentTid != lastDlssgPresentTid || now - pendingExitResetSince >= exitDrainTimeout)
+            {
+                pendingExitReset = false;
+                LOG_INFO("AntiLag2 FG exit reset triggered after async present drain");
+                triggerReset(true);
+            }
+            return;
+        }
+
+        pendingExitReset = false;
+        const bool hardReset =
+            regainedFocus || fgExited || dlssgMultiplierChanged || (menuToggled && (dlssgActiveOrTyping || fgActive));
+        if (hardReset && interpCount > 0 && typing)
+        {
+            g_dlssgPostEntryStabilize.store(true, std::memory_order_release);
+            g_dlssgResetResyncLogs.store(true, std::memory_order_release);
+        }
+        triggerReset(hardReset);
         return;
     }
 
@@ -1530,6 +1552,9 @@ void InputCommon::dlssg_present()
     static bool postEntryResetArmed = false;
     static uint32_t postEntryStableBatches = 0;
     static uint64_t skipOobFrameIdAfterReset = 0;
+    static bool seenOobOnThisThread = false;
+    static bool waitForNextOobBatch = false;
+    static uint32_t waitFallbackPresents = 0;
     constexpr uint32_t requiredStableBatches = 4;
 
     if (g_dlssgResetResyncLogs.exchange(false, std::memory_order_acq_rel))
@@ -1555,6 +1580,8 @@ void InputCommon::dlssg_present()
         postEntryResetArmed = false;
         postEntryStableBatches = 0;
         skipOobFrameIdAfterReset = 0;
+        waitForNextOobBatch = false;
+        waitFallbackPresents = 0;
         return;
     }
 
@@ -1563,14 +1590,6 @@ void InputCommon::dlssg_present()
     if (tech == nullptr)
         return;
 
-    // Keep phase pinned at 0 while an AntiLag 2 driver context reset is pending on the simulation thread.
-    if (tech->is_reset_pending())
-    {
-        presents = 0;
-        lastPresentedOobFrameId = 0;
-        return;
-    }
-
     auto frames = static_cast<uint32_t>(effective_dlssg_interp_count()) + 1;
 
     // Lock phase to Streamline's OUT_OF_BAND_PRESENT_START frame_id when it arrives on the present thread,
@@ -1578,10 +1597,43 @@ void InputCommon::dlssg_present()
     const uint64_t oobFrameId = dlssg_oob_frame_id.load(std::memory_order_acquire);
     const DWORD oobTid = dlssg_oob_present_tid.load(std::memory_order_relaxed);
     const bool hasOobOnThisThread = oobFrameId != 0 && oobTid == GetCurrentThreadId();
+    if (hasOobOnThisThread)
+        seenOobOnThisThread = true;
 
-    // If a post-entry driver reset completed mid-batch, wait for the next batch's frame_id before resuming
+    // Keep phase pinned at 0 while an AntiLag 2 driver context reset is pending on the simulation thread, and
+    // wait for a fresh OOB batch boundary afterward so the new context never starts mid-batch.
+    if (tech->is_reset_pending())
+    {
+        presents = 0;
+        lastPresentedOobFrameId = 0;
+        if (hasOobOnThisThread)
+            skipOobFrameIdAfterReset = oobFrameId;
+        if (seenOobOnThisThread)
+        {
+            waitForNextOobBatch = true;
+            waitFallbackPresents = frames;
+        }
+        return;
+    }
+
+    // If a driver reset completed mid-batch, wait for the next batch's frame_id before resuming
     // frame type markers so the new AntiLag 2 context starts cleanly on Present 0.
-    if (skipOobFrameIdAfterReset != 0)
+    if (waitForNextOobBatch)
+    {
+        if (!hasOobOnThisThread || (skipOobFrameIdAfterReset != 0 && oobFrameId == skipOobFrameIdAfterReset))
+        {
+            if (waitFallbackPresents > 0)
+            {
+                --waitFallbackPresents;
+                return;
+            }
+        }
+
+        waitForNextOobBatch = false;
+        skipOobFrameIdAfterReset = 0;
+        waitFallbackPresents = 0;
+    }
+    else if (skipOobFrameIdAfterReset != 0)
     {
         if (hasOobOnThisThread && oobFrameId == skipOobFrameIdAfterReset)
             return;
