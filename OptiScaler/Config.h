@@ -805,6 +805,8 @@ class Config
 
     // Framerate
     CustomOptional<float> FramerateLimit { 0.0f };
+    // Also space the game's DLSSG presents (generated ones too) by the FPS limit, like RTSS's async limiter
+    CustomOptional<bool> FramerateDlssgPresentPacing { true };
 
     // HDR
     CustomOptional<bool> ForceHDR { false };

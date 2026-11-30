@@ -7171,6 +7171,16 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
             config->FramerateLimit = _limitFps;
         }
 
+        if (bool presentPacing = config->FramerateDlssgPresentPacing.value_or_default();
+            ImGui::Checkbox("DLSSG Present Pacing", &presentPacing))
+        {
+            config->FramerateDlssgPresentPacing = presentPacing;
+        }
+
+        ShowTooltip("With the game's DLSSG and AntiLag 2 or XeLL limiting, also space every present\n"
+                    "(generated ones too) by the FPS limit, like RTSS's limiter does.\n"
+                    "Keeps latency low after FG turns off and on again (in-game menus).");
+
         ImGui::Spacing();
         if (auto ch = ScopedCollapsingHeader("VRR Frame Cap Calculator"); ch.IsHeaderOpen())
         {

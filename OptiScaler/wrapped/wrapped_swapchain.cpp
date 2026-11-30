@@ -555,6 +555,7 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
     ID3D12CommandQueue* fgPresentQueue = nullptr;
     uint32_t fgFrameMultiplier = 1;
+    uint32_t dlssgPacingUs = 0;
 
     if (willPresent)
     {
@@ -590,7 +591,13 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         {
             // The game's DLSSG presents through here
             InputCommon::dlssg_present();
+            dlssgPacingUs = InputCommon::dlssg_present_pacing_interval_us();
         }
+
+        // Space DLSSG's presents by the FPS limit right before the real present (where RTSS's limiter sleeps), a 0
+        // resets the schedule when the pacing doesn't apply
+        if (isCurrent)
+            FrameLimit::pace_present(dlssgPacingUs);
 
         if (isCurrent)
             State::Instance().frameCount++;

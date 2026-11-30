@@ -175,6 +175,8 @@ class InputCommon
     static void fg_output_present(ID3D12CommandQueue* presentQueue, bool presented, uint32_t frameMultiplier);
     // The game's DLSSG presents through the wrapped swapchain, AntiLag 2 gets the frame type of each present there
     static bool dlssg_types_presents();
+    // Interval the game's DLSSG presents are spaced by while AntiLag 2 or XeLL limits its real frames, 0 = none
+    static uint32_t dlssg_present_pacing_interval_us();
     struct ScopedPresentGuard
     {
         std::shared_ptr<LowLatencyTech> tech;

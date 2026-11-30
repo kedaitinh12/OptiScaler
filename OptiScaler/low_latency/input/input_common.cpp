@@ -1378,6 +1378,32 @@ bool InputCommon::dlssg_types_presents()
            fgOutput != FGOutput::FlipMeter && effective_dlssg_interp_count() > 0;
 }
 
+// The "double cap": AntiLag 2 / XeLL pace the game's real frames at multiplier / limit, this spaces each of DLSSG's
+// presents at 1 / limit as well, like RTSS's async limiter on AMD (its Reflex mode falls back to it there). Without
+// it a few frames queued during an eOff -> eOn transition (in-game menu) are never drained: production and display
+// run at the same rate, so whole frame latency stays ~3 real frames higher until restart.
+uint32_t InputCommon::dlssg_present_pacing_interval_us()
+{
+    if (!Config::Instance()->FramerateDlssgPresentPacing.value_or_default() || !limits_fps || InputXeLL::IsNative())
+        return 0;
+
+    if (activeOutput != LowLatencyMode::AntiLag2 && (activeOutput != LowLatencyMode::XeLL || xefg_paced()))
+        return 0;
+
+    auto fgOutput = State::Instance().activeFgOutput;
+    if (fgOutput == FGOutput::FSRFG || fgOutput == FGOutput::XeFG || fgOutput == FGOutput::FlipMeter)
+        return 0;
+
+    if (effective_dlssg_interp_count() <= 0)
+        return 0;
+
+    const float fpsLimit = FrameLimit::targetFps();
+    if (fpsLimit <= 0.0f)
+        return 0;
+
+    return static_cast<uint32_t>(std::round(1'000'000.0 / fpsLimit));
+}
+
 // As FSR-FG's swapchain: the frame type right before each present of a game frame with generated frames
 void InputCommon::fg_frame_type(bool interpolated)
 {
