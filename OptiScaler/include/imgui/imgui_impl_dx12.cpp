@@ -103,10 +103,11 @@ static ImGui_ImplDX12_Data* ImGui_ImplDX12_GetBackendData()
 // Buffers used during the rendering of a frame
 struct ImGui_ImplDX12_RenderBuffers
 {
-    ID3D12Resource*     IndexBuffer;
-    ID3D12Resource*     VertexBuffer;
-    int                 IndexBufferSize;
-    int                 VertexBufferSize;
+    ID3D12Resource*             IndexBuffer;
+    ID3D12Resource*             VertexBuffer;
+    int                         IndexBufferSize;
+    int                         VertexBufferSize;
+    ImVector<ID3D12Resource*>   UploadBuffers;
 };
 
 // Buffers used for secondary viewports created by the multi-viewports systems
@@ -175,6 +176,7 @@ struct ImGui_ImplDX12_ViewportData
         {
             IM_ASSERT(FrameCtx[i].CommandAllocator == nullptr && FrameCtx[i].RenderTarget == nullptr);
             IM_ASSERT(FrameRenderBuffers[i].IndexBuffer == nullptr && FrameRenderBuffers[i].VertexBuffer == nullptr);
+            IM_ASSERT(FrameRenderBuffers[i].UploadBuffers.empty());
         }
 
         delete[] FrameCtx; FrameCtx = nullptr;
@@ -190,6 +192,7 @@ struct VERTEX_CONSTANT_BUFFER_DX12
 // Forward Declarations
 static void ImGui_ImplDX12_InitPlatformInterface();
 static void ImGui_ImplDX12_ShutdownPlatformInterface();
+static void ImGui_ImplDX12_UpdateTextureInternal(ImTextureData* tex, ID3D12GraphicsCommandList* active_cmd_list, ImVector<ID3D12Resource*>* deferred_uploads);
 
 // Functions
 static void ImGui_ImplDX12_SetupRenderState(ImDrawData* draw_data, ID3D12GraphicsCommandList* command_list, ImGui_ImplDX12_RenderBuffers* fr)
@@ -261,18 +264,24 @@ void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandL
     if (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f)
         return;
 
-    // Catch up with texture updates. Most of the times, the list will have 1 element with an OK status, aka nothing to do.
-    // (This almost always points to ImGui::GetPlatformIO().Textures[] but is part of ImDrawData to allow overriding or disabling texture updates).
-    if (draw_data->Textures != nullptr)
-        for (ImTextureData* tex : *draw_data->Textures)
-            if (tex->Status != ImTextureStatus_OK)
-                ImGui_ImplDX12_UpdateTexture(tex);
-
     // FIXME: We are assuming that this only gets called once per frame!
     ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
     ImGui_ImplDX12_ViewportData* vd = (ImGui_ImplDX12_ViewportData*)draw_data->OwnerViewport->RendererUserData;
     vd->FrameIndex++;
     ImGui_ImplDX12_RenderBuffers* fr = &vd->FrameRenderBuffers[vd->FrameIndex % bd->numFramesInFlight];
+
+    // Release texture upload buffers from this frame slot (now past numFramesInFlight)
+    for (int i = 0; i < fr->UploadBuffers.Size; i++)
+        SafeRelease(fr->UploadBuffers[i]);
+    fr->UploadBuffers.shrink(0);
+
+    // Catch up with texture updates. Most of the times, the list will have 1 element with an OK status, aka nothing to do.
+    // Record texture copies directly onto the caller's command_list to avoid creating a temporary command allocator/queue
+    // submission and blocking WaitForSingleObject(INFINITE) on the SwapChain queue (which deadlocks Streamline's pacer thread).
+    if (draw_data->Textures != nullptr)
+        for (ImTextureData* tex : *draw_data->Textures)
+            if (tex->Status != ImTextureStatus_OK)
+                ImGui_ImplDX12_UpdateTextureInternal(tex, command_list, &fr->UploadBuffers);
 
     // Create and grow vertex/index buffers if needed
     if (fr->VertexBuffer == nullptr || fr->VertexBufferSize < draw_data->TotalVtxCount)
@@ -422,6 +431,11 @@ static void ImGui_ImplDX12_DestroyTexture(ImTextureData* tex)
 
 void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
 {
+    ImGui_ImplDX12_UpdateTextureInternal(tex, nullptr, nullptr);
+}
+
+static void ImGui_ImplDX12_UpdateTextureInternal(ImTextureData* tex, ID3D12GraphicsCommandList* active_cmd_list, ImVector<ID3D12Resource*>* deferred_uploads)
+{
     ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
     bool need_barrier_before_copy = true; // Do we need a resource barrier before we copy new data in?
 
@@ -454,8 +468,14 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
         ID3D12Resource* pTexture = nullptr;
-        bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+        HRESULT hr_tex = bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pTexture));
+        if (FAILED(hr_tex) || pTexture == nullptr)
+        {
+            bd->InitInfo.SrvDescriptorFreeFn(&bd->InitInfo, backend_tex->hFontSrvCpuDescHandle, backend_tex->hFontSrvGpuDescHandle);
+            IM_DELETE(backend_tex);
+            return;
+        }
 
         // Create SRV
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;
@@ -516,50 +536,43 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
         props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
         props.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
 
-        // FIXME-OPT: Can upload buffer be reused?
         ID3D12Resource* uploadBuffer = nullptr;
         HRESULT hr = bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuffer));
         IM_ASSERT(SUCCEEDED(hr));
 
-        // Create temporary command list and execute immediately
-        ID3D12Fence* fence = nullptr;
-        hr = bd->pd3dDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
-        IM_ASSERT(SUCCEEDED(hr));
+        // On failure, roll back a freshly created texture so the next frame can retry WantCreate cleanly
+        // (otherwise TexID/BackendUserData stay set and the WantCreate asserts fire / texture + SRV leak).
+        auto rollback_on_failure = [&]()
+        {
+            if (tex->Status == ImTextureStatus_WantCreate)
+            {
+                ImGui_ImplDX12_DestroyTexture(tex);
+                tex->SetStatus(ImTextureStatus_WantCreate);
+            }
+        };
 
-        HANDLE event = ::CreateEvent(0, 0, 0, 0);
-        IM_ASSERT(event != nullptr);
-
-        // FIXME-OPT: Create once and reuse?
-        ID3D12CommandAllocator* cmdAlloc = nullptr;
-        hr = bd->pd3dDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAlloc));
-        IM_ASSERT(SUCCEEDED(hr));
-
-        // FIXME-OPT: Can be use the one from user? (pass ID3D12GraphicsCommandList* to ImGui_ImplDX12_UpdateTextures)
-        ID3D12GraphicsCommandList* cmdList = nullptr;
-        hr = bd->pd3dDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAlloc, nullptr, IID_PPV_ARGS(&cmdList));
-        IM_ASSERT(SUCCEEDED(hr));
+        if (FAILED(hr) || uploadBuffer == nullptr)
+        {
+            rollback_on_failure();
+            return;
+        }
 
         // Copy to upload buffer
         void* mapped = nullptr;
-        D3D12_RANGE range = { 0, upload_size };
-        hr = uploadBuffer->Map(0, &range, &mapped);
+        D3D12_RANGE read_range = { 0, 0 };
+        D3D12_RANGE write_range = { 0, upload_size };
+        hr = uploadBuffer->Map(0, &read_range, &mapped);
         IM_ASSERT(SUCCEEDED(hr));
+        if (FAILED(hr) || mapped == nullptr)
+        {
+            uploadBuffer->Release();
+            rollback_on_failure();
+            return;
+        }
         for (int y = 0; y < upload_h; y++)
             memcpy((void*)((uintptr_t)mapped + y * upload_pitch_dst), tex->GetPixelsAt(upload_x, upload_y + y), upload_pitch_src);
-        uploadBuffer->Unmap(0, &range);
-
-        if (need_barrier_before_copy)
-        {
-            D3D12_RESOURCE_BARRIER barrier = {};
-            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            barrier.Transition.pResource = backend_tex->pTextureResource;
-            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-            cmdList->ResourceBarrier(1, &barrier);
-        }
+        uploadBuffer->Unmap(0, &write_range);
 
         D3D12_TEXTURE_COPY_LOCATION srcLocation = {};
         D3D12_TEXTURE_COPY_LOCATION dstLocation = {};
@@ -575,40 +588,99 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
             dstLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             dstLocation.SubresourceIndex = 0;
         }
-        cmdList->CopyTextureRegion(&dstLocation, upload_x, upload_y, 0, &srcLocation, nullptr);
 
+        if (active_cmd_list != nullptr && deferred_uploads != nullptr)
         {
-            D3D12_RESOURCE_BARRIER barrier = {};
-            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            barrier.Transition.pResource = backend_tex->pTextureResource;
-            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            cmdList->ResourceBarrier(1, &barrier);
+            // Inline async upload on the active graphics command list (no extra queue submit, no CPU fence wait)
+            if (need_barrier_before_copy)
+            {
+                D3D12_RESOURCE_BARRIER barrier = {};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                barrier.Transition.pResource = backend_tex->pTextureResource;
+                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                active_cmd_list->ResourceBarrier(1, &barrier);
+            }
+
+            active_cmd_list->CopyTextureRegion(&dstLocation, upload_x, upload_y, 0, &srcLocation, nullptr);
+
+            {
+                D3D12_RESOURCE_BARRIER barrier = {};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                barrier.Transition.pResource = backend_tex->pTextureResource;
+                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                active_cmd_list->ResourceBarrier(1, &barrier);
+            }
+
+            deferred_uploads->push_back(uploadBuffer);
+            tex->SetStatus(ImTextureStatus_OK);
         }
+        else
+        {
+            // Fallback for direct external calls to ImGui_ImplDX12_UpdateTexture() outside RenderDrawData
+            ID3D12Fence* fence = nullptr;
+            hr = bd->pd3dDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+            IM_ASSERT(SUCCEEDED(hr));
 
-        hr = cmdList->Close();
-        IM_ASSERT(SUCCEEDED(hr));
+            HANDLE event = ::CreateEvent(0, 0, 0, 0);
+            IM_ASSERT(event != nullptr);
 
-        ID3D12CommandQueue* cmdQueue = bd->pCommandQueue;
-        cmdQueue->ExecuteCommandLists(1, (ID3D12CommandList* const*)&cmdList);
-        hr = cmdQueue->Signal(fence, 1);
-        IM_ASSERT(SUCCEEDED(hr));
+            ID3D12CommandAllocator* cmdAlloc = nullptr;
+            hr = bd->pd3dDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAlloc));
+            IM_ASSERT(SUCCEEDED(hr));
 
-        // FIXME-OPT: Suboptimal?
-        // - To remove this may need to create NumFramesInFlight x ImGui_ImplDX12_FrameContext in backend data (mimick docking version)
-        // - Store per-frame in flight: upload buffer?
-        // - Where do cmdList and cmdAlloc fit?
-        fence->SetEventOnCompletion(1, event);
-        ::WaitForSingleObject(event, INFINITE);
+            ID3D12GraphicsCommandList* cmdList = nullptr;
+            hr = bd->pd3dDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAlloc, nullptr, IID_PPV_ARGS(&cmdList));
+            IM_ASSERT(SUCCEEDED(hr));
 
-        cmdList->Release();
-        cmdAlloc->Release();
-        ::CloseHandle(event);
-        fence->Release();
-        uploadBuffer->Release();
-        tex->SetStatus(ImTextureStatus_OK);
+            if (need_barrier_before_copy)
+            {
+                D3D12_RESOURCE_BARRIER barrier = {};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                barrier.Transition.pResource = backend_tex->pTextureResource;
+                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                cmdList->ResourceBarrier(1, &barrier);
+            }
+
+            cmdList->CopyTextureRegion(&dstLocation, upload_x, upload_y, 0, &srcLocation, nullptr);
+
+            {
+                D3D12_RESOURCE_BARRIER barrier = {};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                barrier.Transition.pResource = backend_tex->pTextureResource;
+                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                cmdList->ResourceBarrier(1, &barrier);
+            }
+
+            hr = cmdList->Close();
+            IM_ASSERT(SUCCEEDED(hr));
+
+            ID3D12CommandQueue* cmdQueue = bd->pCommandQueue;
+            cmdQueue->ExecuteCommandLists(1, (ID3D12CommandList* const*)&cmdList);
+            hr = cmdQueue->Signal(fence, 1);
+            IM_ASSERT(SUCCEEDED(hr));
+
+            fence->SetEventOnCompletion(1, event);
+            ::WaitForSingleObject(event, INFINITE);
+
+            cmdList->Release();
+            cmdAlloc->Release();
+            ::CloseHandle(event);
+            fence->Release();
+            uploadBuffer->Release();
+            tex->SetStatus(ImTextureStatus_OK);
+        }
     }
 
     if (tex->Status == ImTextureStatus_WantDestroy && tex->UnusedFrames >= (int)bd->numFramesInFlight)
@@ -851,6 +923,9 @@ static void ImGui_ImplDX12_DestroyRenderBuffers(ImGui_ImplDX12_RenderBuffers* re
 {
     SafeRelease(render_buffers->IndexBuffer);
     SafeRelease(render_buffers->VertexBuffer);
+    for (int i = 0; i < render_buffers->UploadBuffers.Size; i++)
+        SafeRelease(render_buffers->UploadBuffers[i]);
+    render_buffers->UploadBuffers.clear();
     render_buffers->IndexBufferSize = render_buffers->VertexBufferSize = 0;
 }
 
