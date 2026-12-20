@@ -1116,8 +1116,8 @@ static void ResolveDlssgResizeSize(IDXGISwapChain* chain, UINT& width, UINT& hei
     const UINT beforeH = height;
     RECT client {};
     const bool minimized = IsIconic(desc.OutputWindow) != FALSE;
-    const bool useClient = !minimized && GetClientRect(desc.OutputWindow, &client) &&
-                           client.right > client.left && client.bottom > client.top;
+    const bool haveRect = !minimized && GetClientRect(desc.OutputWindow, &client);
+    const bool useClient = haveRect && client.right > client.left && client.bottom > client.top;
     // While minimized, keep the current positive buffer size until the next resize.
     const UINT w = useClient ? static_cast<UINT>(client.right - client.left) : desc.BufferDesc.Width;
     const UINT h = useClient ? static_cast<UINT>(client.bottom - client.top) : desc.BufferDesc.Height;
