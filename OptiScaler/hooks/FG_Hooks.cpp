@@ -1097,6 +1097,44 @@ HRESULT FGHooks::hkGetFullscreenState(IDXGISwapChain* This, BOOL* pFullscreen, I
     return result;
 }
 
+// Streamline may allocate proxy textures before DXGI resolves zero dimensions.
+// Only adjust the registered DLSS-G HWND chain. Leave count, format and flags to DXGI.
+static void ResolveDlssgResizeSize(IDXGISwapChain* chain, UINT& width, UINT& height, const char* api)
+{
+    if ((width && height) || !chain || State::Instance().activeFgOutput != FGOutput::DLSSG ||
+        chain != State::Instance().currentFGSwapchain)
+        return;
+
+    DXGI_SWAP_CHAIN_DESC desc {};
+    if (FAILED(chain->GetDesc(&desc)) || !desc.OutputWindow || !IsWindow(desc.OutputWindow))
+    {
+        LOG_DEBUG("DLSSG {}: keeping {}x{} (no valid HWND)", api, width, height);
+        return;
+    }
+
+    const UINT beforeW = width;
+    const UINT beforeH = height;
+    RECT client {};
+    const bool minimized = IsIconic(desc.OutputWindow) != FALSE;
+    const bool useClient = !minimized && GetClientRect(desc.OutputWindow, &client) &&
+                           client.right > client.left && client.bottom > client.top;
+    // While minimized, keep the current positive buffer size until the next resize.
+    const UINT w = useClient ? static_cast<UINT>(client.right - client.left) : desc.BufferDesc.Width;
+    const UINT h = useClient ? static_cast<UINT>(client.bottom - client.top) : desc.BufferDesc.Height;
+    if ((!width && !w) || (!height && !h))
+    {
+        LOG_WARN("DLSSG {}: keeping {}x{} (no usable size)", api, width, height);
+        return;
+    }
+
+    if (!width)
+        width = w;
+    if (!height)
+        height = h;
+    LOG_INFO("DLSSG {}: {}x{} -> {}x{} source={} minimized={}", api, beforeW, beforeH, width, height,
+             useClient ? "client" : "buffer", minimized);
+}
+
 HRESULT FGHooks::hkResizeBuffers(IDXGISwapChain* This, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat,
                                  UINT SwapChainFlags)
 {
@@ -1155,6 +1193,8 @@ HRESULT FGHooks::hkResizeBuffers(IDXGISwapChain* This, UINT BufferCount, UINT Wi
 
     LOG_DEBUG("BufferCount: {}, Width: {}, Height: {}, NewFormat:{}, SwapChainFlags: {:X}", BufferCount, Width, Height,
               (UINT) NewFormat, SwapChainFlags);
+
+    ResolveDlssgResizeSize(This, Width, Height, "ResizeBuffers");
 
     auto fgDx12 = State::Instance().currentFG;
     IFGFeature* fg = fgDx12;
@@ -1356,6 +1396,8 @@ HRESULT FGHooks::hkResizeBuffers1(IDXGISwapChain3* This, UINT BufferCount, UINT 
 
     LOG_DEBUG("BufferCount: {}, Width: {}, Height: {}, NewFormat:{}, SwapChainFlags: {:X}, Caller: {}", BufferCount,
               Width, Height, (UINT) Format, SwapChainFlags, Util::WhoIsTheCaller(_ReturnAddress()));
+
+    ResolveDlssgResizeSize(This, Width, Height, "ResizeBuffers1");
 
     auto fgDx12 = State::Instance().currentFG;
     IFGFeature* fg = fgDx12;
